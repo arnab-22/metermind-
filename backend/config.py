@@ -42,7 +42,12 @@ class Settings(BaseSettings):
     @property
     def effective_database_url(self) -> str:
         if self.use_cloud_db:
-            return self.database_url.strip()
+            url = self.database_url.strip()
+            if url.startswith("postgres://"):
+                url = "postgresql+psycopg2://" + url[len("postgres://") :]
+            elif url.startswith("postgresql://"):
+                url = "postgresql+psycopg2://" + url[len("postgresql://") :]
+            return url
         self.local_db_path.parent.mkdir(parents=True, exist_ok=True)
         return f"sqlite:///{self.local_db_path.resolve().as_posix()}"
 
