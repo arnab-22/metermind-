@@ -1,0 +1,92 @@
+"""SQLAlchemy database layer supporting Neon PostgreSQL with local SQLite fallback."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+
+from sqlalchemy import (
+    Column,
+    DateTime,
+    Float,
+    Integer,
+    JSON,
+    String,
+    Text,
+    create_engine,
+    event,
+)
+from sqlalchemy.orm import DeclarativeBase, sessionmaker
+
+from backend.config import settings
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class AnalysisRun(Base):
+    __tablename__ = "analysis_runs"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    run_id = Column(String(64), unique=True, nullable=False, index=True)
+    filename = Column(String(255), nullable=False)
+    detected_mode = Column(String(32), nullable=False, index=True)
+    meter_count = Column(Integer, nullable=False, default=0)
+    high_risk_count = Column(Integer, nullable=False, default=0)
+    medium_risk_count = Column(Integer, nullable=False, default=0)
+    low_risk_count = Column(Integer, nullable=False, default=0)
+    total_rows = Column(Integer, nullable=False, default=0)
+    dropped_rows = Column(Integer, nullable=False, default=0)
+    storage_path = Column(String(512), nullable=True)
+    created_at = Column(DateTime, nullable=False, default=lambda: datetime.now(timezone.utc))
+
+
+class ConsumerRisk(Base):
+    __tablename__ = "consumer_risks"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    meter_id = Column(String(128), unique=True, nullable=False, index=True)
+    detected_mode = Column(String(32), nullable=False, index=True)
+    risk_score = Column(Float, nullable=False, default=0.0, index=True)
+    risk_level = Column(String(16), nullable=False, default="Low")
+    rule_score = Column(Float, nullable=False, default=0.0)
+    ml_score = Column(Float, nullable=False, default=0.0)
+    reason_tags = Column(Text, nullable=False, default="")
+    metrics_json = Column(JSON, nullable=False, default=dict)
+    run_id = Column(String(64), nullable=False, index=True)
+    storage_path = Column(String(512), nullable=True)
+    updated_at = Column(DateTime, nullable=False, default=lambda: datetime.now(timezone.utc))
+
+
+_connect_args = {}
+if not settings.use_cloud_db:
+    _connect_args = {"check_same_thread": False}
+
+engine = create_engine(
+    settings.effective_database_url,
+    connect_args=_connect_args,
+    pool_pre_ping=True,
+)
+
+if not settings.use_cloud_db:
+    @event.listens_for(engine, "connect")
+    def _set_sqlite_pragma(dbapi_connection, _connection_record):
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA journal_mode=WAL;")
+        cursor.close()
+
+SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+
+
+def init_db() -> None:
+    """Create tables if they do not exist."""
+    Base.metadata.create_all(bind=engine)
+
+
+def get_db():
+    """FastAPI dependency yielding a SQLAlchemy session."""
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()

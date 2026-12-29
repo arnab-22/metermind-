@@ -1,0 +1,62 @@
+"""Parquet storage helper for Cloudflare R2 (S3-compatible) with local fallback."""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+import polars as pl
+
+from backend.config import settings
+
+
+def _safe_name(value: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]", "_", value)
+
+
+def _r2_storage_options() -> dict[str, str]:
+    return {
+        "aws_access_key_id": settings.r2_access_key_id.strip(),
+        "aws_secret_access_key": settings.r2_secret_access_key.strip(),
+        "aws_endpoint_url": settings.r2_endpoint_url.strip(),
+        "aws_region": "auto",
+    }
+
+
+def save_parquet(df: pl.DataFrame, run_id: str, mode: str) -> str:
+    """Write standardized/enriched Parquet to R2 or local ./data/parquet/."""
+    safe_run = _safe_name(run_id)
+    safe_mode = _safe_name(mode)
+    rel_key = f"{safe_mode}/{safe_run}.parquet"
+
+    if settings.use_cloud_storage:
+        uri = f"s3://{settings.r2_bucket_name.strip()}/{rel_key}"
+        df.write_parquet(uri, storage_options=_r2_storage_options())
+        return uri
+
+    target = settings.local_parquet_dir / safe_mode / f"{safe_run}.parquet"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    df.write_parquet(target)
+    return str(target.resolve())
+
+
+def read_meter_timeseries(storage_path: str, meter_id: str) -> pl.DataFrame:
+    """Read Parquet for a given meter_id from R2 or local disk."""
+    if storage_path.startswith("s3://"):
+        return (
+            pl.scan_parquet(storage_path, storage_options=_r2_storage_options())
+            .filter(pl.col("meter_id") == str(meter_id))
+            .sort("timestamp")
+            .collect()
+        )
+
+    path = Path(storage_path)
+    if not path.exists():
+        raise FileNotFoundError(f"Parquet file not found: {storage_path}")
+
+    return (
+        pl.scan_parquet(path)
+        .filter(pl.col("meter_id") == str(meter_id))
+        .sort("timestamp")
+        .collect()
+    )
