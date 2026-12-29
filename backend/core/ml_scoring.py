@@ -12,6 +12,15 @@ from backend.core.daily_engine import analyze_daily_data
 
 MODEL_ARTIFACT_PATH = Path(__file__).resolve().parent.parent / "models" / "daily_changeover_v1.joblib"
 
+EXPECTED_FEATURE_COLS = [
+    "zero_day_ratio",
+    "max_zero_streak",
+    "max_toggle_spike_kwh",
+    "mean_daily_kwh",
+    "std_daily_kwh",
+    "mean_pf",
+]
+
 
 def load_model_artifact(path: Path = MODEL_ARTIFACT_PATH) -> dict:
     """Load the serialized supervised model bundle once at startup."""
@@ -26,6 +35,11 @@ def load_model_artifact(path: Path = MODEL_ARTIFACT_PATH) -> dict:
     if missing:
         raise RuntimeError(
             f"Invalid supervised model artifact at '{path}': missing keys {sorted(missing)}"
+        )
+    if list(artifact["feature_cols"]) != EXPECTED_FEATURE_COLS:
+        raise RuntimeError(
+            f"Feature schema mismatch in '{path}': "
+            f"expected {EXPECTED_FEATURE_COLS}, got {list(artifact['feature_cols'])}"
         )
     return artifact
 
@@ -46,11 +60,15 @@ def _classify_risk_level(score: float) -> str:
 
 def _predict_supervised_proba(daily_features_df: pl.DataFrame) -> np.ndarray:
     """Return calibrated probability * 100 in [0, 100] using the saved supervised model."""
-    missing = [c for c in FEATURE_COLS if c not in daily_features_df.columns]
+    missing = [c for c in EXPECTED_FEATURE_COLS if c not in daily_features_df.columns]
     if missing:
         raise ValueError(f"Missing required daily features for supervised scoring: {missing}")
 
-    X = daily_features_df.select(FEATURE_COLS).fill_null(0.0).to_numpy().astype(float)
+    X = (
+        daily_features_df.select(EXPECTED_FEATURE_COLS)
+        .with_columns([pl.col(c).cast(pl.Float64, strict=False).fill_null(0.0).fill_nan(0.0) for c in EXPECTED_FEATURE_COLS])
+        .to_numpy()
+    )
     X = np.nan_to_num(X, nan=0.0, posinf=0.0, neginf=0.0)
     probs = _MODEL.predict_proba(X)[:, 1] * 100.0
     return np.clip(probs, 0.0, 100.0)

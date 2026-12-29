@@ -6,6 +6,7 @@ import math
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 from fastapi import Depends, FastAPI, File, HTTPException, Query, UploadFile
@@ -34,11 +35,14 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+ALLOWED_EXTENSIONS = {".xlsx", ".xls", ".csv"}
+MAX_UPLOAD_BYTES = 25 * 1024 * 1024  # 25 MB
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origins,
-    allow_credentials=True,
-    allow_methods=["*"],
+    allow_credentials="*" not in settings.cors_origins,
+    allow_methods=["GET", "POST", "OPTIONS"],
     allow_headers=["*"],
 )
 
@@ -87,11 +91,23 @@ async def analyze_file(
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
 ):
-    filename = file.filename or "upload.xlsx"
-    raw_bytes = await file.read()
+    raw_filename = file.filename or "upload.xlsx"
+    filename = Path(raw_filename).name[:255] or "upload.xlsx"
+    ext = Path(filename).suffix.lower()
+    if ext not in ALLOWED_EXTENSIONS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported file extension '{ext}'. Allowed: {', '.join(sorted(ALLOWED_EXTENSIONS))}.",
+        )
 
+    raw_bytes = await file.read(MAX_UPLOAD_BYTES + 1)
     if not raw_bytes:
         raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+    if len(raw_bytes) > MAX_UPLOAD_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"Uploaded file exceeds maximum allowed size of {MAX_UPLOAD_BYTES // (1024 * 1024)} MB.",
+        )
 
     try:
         detected_mode, clean_df, meta = ingest_and_standardize(raw_bytes, filename=filename)
@@ -201,7 +217,11 @@ async def analyze_file(
             created_at=now,
         )
     )
-    db.commit()
+    try:
+        db.commit()
+    except Exception as exc:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=f"Failed to save analysis results: {exc}") from exc
 
     avg_risk = (
         round(sum(c["risk_score"] for c in consumers_payload) / len(consumers_payload), 2)
