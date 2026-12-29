@@ -161,6 +161,7 @@ st.markdown(
     .mm-badge-medium { background: #FEF3C7; color: #92400E; border: 1px solid #FCD34D; }
     .mm-badge-low { background: #DCFCE7; color: #166534; border: 1px solid #86EFAC; }
     .mm-badge-mode { background: #E0EBF5; color: #1E4E79; border: 1px solid #B7CFE5; }
+    .mm-badge-model { background: #EEF2FF; color: #3730A3; border: 1px solid #C7D2FE; }
 
     /* Chart card */
     .mm-section-title {
@@ -248,7 +249,7 @@ def render_kpi_strip(consumer: dict[str, Any]) -> None:
 
     border_color = "#DC2626" if level == "High" else ("#D97706" if level == "Medium" else "#16A34A")
 
-    c1, c2, c3, c4 = st.columns([1.0, 1.0, 1.35, 3.1])
+    c1, c2, c3, c4 = st.columns([1.0, 1.0, 1.55, 2.9])
     with c1:
         st.markdown(
             f"""
@@ -273,8 +274,11 @@ def render_kpi_strip(consumer: dict[str, Any]) -> None:
         st.markdown(
             f"""
             <div class="mm-kpi-card">
-                <div class="mm-kpi-label">Detected Mode</div>
-                <div style="margin-top:0.2rem;"><span class="mm-badge mm-badge-mode">{mode_label(mode)}</span></div>
+                <div class="mm-kpi-label">Detected Mode & Model</div>
+                <div style="margin-top:0.2rem;display:flex;flex-direction:column;gap:0.25rem;align-items:flex-start;">
+                    <span class="mm-badge mm-badge-mode">{mode_label(mode)}</span>
+                    <span class="mm-badge mm-badge-model">Model: Supervised ML (v1)</span>
+                </div>
             </div>
             """,
             unsafe_allow_html=True,
@@ -561,9 +565,13 @@ with st.sidebar:
         label_visibility="collapsed",
     )
     st.divider()
+    st.markdown('<span class="mm-badge mm-badge-model">Model: Supervised ML (v1)</span>', unsafe_allow_html=True)
     ok_health, health_data = api_get("/health")
     if ok_health:
-        st.caption(f"API: Online ({health_data.get('db_mode')} / {health_data.get('storage_mode')})")
+        st.caption(
+            f"API: Online ({health_data.get('db_mode')} / {health_data.get('storage_mode')}) "
+            f"· `{health_data.get('model_version', 'supervised_v1')}`"
+        )
     else:
         st.error("API Offline")
         st.caption(str(health_data))

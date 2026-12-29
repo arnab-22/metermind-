@@ -18,7 +18,7 @@ from backend.core.ingestion import (
     standardize_interval_3phase,
 )
 from backend.core.interval_engine import analyze_interval_data
-from backend.core.ml_scoring import score_meters
+from backend.core.ml_scoring import MODEL_ARTIFACT_PATH, MODEL_VERSION, load_model_artifact, score_meters
 
 WORKSPACE_ROOT = Path(__file__).resolve().parent.parent
 
@@ -166,11 +166,12 @@ class TestIntervalEngine:
         assert float(feat["max_step_spike"][0]) == pytest.approx(5.0)
         assert int(feat["step_spike_count"][0]) >= 1
 
-        # ML scoring must work gracefully for n=1 (< 3)
-        scored = score_meters(feat, "interval_3phase")
+        # Scoring works cleanly for n=1 and attaches supervised_v1 metadata
+        scored = score_meters(feat, "interval_3phase", ts_df=df)
         assert scored.height == 1
         assert 0.0 <= float(scored["risk_score"][0]) <= 100.0
         assert scored["risk_level"][0] in {"Low", "Medium", "High"}
+        assert scored["model_version"][0] == "supervised_v1"
         assert "zero/baseline load" in scored["reason_tags"][0].lower()
 
 
@@ -227,27 +228,39 @@ class TestDailyEngine:
         assert scored["risk_level"][0] == "High"
 
 
-class TestSampleWorkbooks:
-    def test_ok_meters_workbook(self):
+class TestSupervisedModelAndSamples:
+    def test_model_artifact_loads_cleanly(self):
+        assert MODEL_ARTIFACT_PATH.exists()
+        artifact = load_model_artifact(MODEL_ARTIFACT_PATH)
+        assert artifact["model_version"] == "supervised_v1"
+        assert MODEL_VERSION == "supervised_v1"
+        assert len(artifact["feature_cols"]) == 6
+        assert hasattr(artifact["model"], "predict_proba")
+
+    def test_ok_meters_score_low_risk(self):
         path = WORKSPACE_ROOT / "ok meters data.xlsx"
         if not path.exists():
             pytest.skip("ok meters data.xlsx not present")
         mode, df, meta = ingest_and_standardize(path)
         assert mode == "interval_3phase"
         assert df.height > 0
-        ts, feat = analyze_interval_data(df)
-        scored = score_meters(feat, mode)
+        _, feat = analyze_interval_data(df)
+        scored = score_meters(feat, mode, ts_df=df)
         assert scored.height == meta["meter_count"]
-        assert all(0.0 <= s <= 100.0 for s in scored["risk_score"].to_list())
+        assert all(v == "supervised_v1" for v in scored["model_version"].to_list())
+        assert all(0.0 <= s < 40.0 for s in scored["risk_score"].to_list())
+        assert all(lvl == "Low" for lvl in scored["risk_level"].to_list())
 
-    def test_suspect_meter_workbook(self):
+    def test_suspect_meters_score_medium_or_high_risk(self):
         path = WORKSPACE_ROOT / "suspect meter data.xlsx"
         if not path.exists():
             pytest.skip("suspect meter data.xlsx not present")
         mode, df, meta = ingest_and_standardize(path)
         assert mode == "daily_energy"
         assert df.height > 0
-        ts, feat = analyze_daily_data(df)
-        scored = score_meters(feat, mode)
+        _, feat = analyze_daily_data(df)
+        scored = score_meters(feat, mode, ts_df=df)
         assert scored.height == meta["meter_count"]
-        assert all(0.0 <= s <= 100.0 for s in scored["risk_score"].to_list())
+        assert all(v == "supervised_v1" for v in scored["model_version"].to_list())
+        assert all(s >= 40.0 for s in scored["risk_score"].to_list())
+        assert all(lvl in {"Medium", "High"} for lvl in scored["risk_level"].to_list())

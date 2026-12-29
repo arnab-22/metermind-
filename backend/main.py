@@ -17,7 +17,7 @@ from backend.config import settings
 from backend.core.daily_engine import analyze_daily_data
 from backend.core.ingestion import ingest_and_standardize
 from backend.core.interval_engine import analyze_interval_data
-from backend.core.ml_scoring import score_meters
+from backend.core.ml_scoring import MODEL_VERSION, score_meters
 from backend.db import AnalysisRun, ConsumerRisk, get_db, init_db
 from backend.storage import read_meter_timeseries, save_parquet
 
@@ -76,6 +76,7 @@ def health_check():
     return {
         "status": "ok",
         "service": "metermind-api",
+        "model_version": MODEL_VERSION,
         "db_mode": "cloud_postgres" if settings.use_cloud_db else "local_sqlite",
         "storage_mode": "cloudflare_r2" if settings.use_cloud_storage else "local_parquet",
     }
@@ -102,7 +103,7 @@ async def analyze_file(
     else:
         enriched_ts_df, features_df = analyze_daily_data(clean_df)
 
-    scored_df = score_meters(features_df, detected_mode)
+    scored_df = score_meters(features_df, detected_mode, ts_df=clean_df)
     run_id = uuid.uuid4().hex[:12]
 
     try:
@@ -114,7 +115,16 @@ async def analyze_file(
     consumers_payload: list[dict[str, Any]] = []
     high_cnt = med_cnt = low_cnt = 0
 
-    meta_cols = {"meter_id", "detected_mode", "risk_score", "risk_level", "rule_score", "ml_score", "reason_tags"}
+    meta_cols = {
+        "meter_id",
+        "detected_mode",
+        "model_version",
+        "risk_score",
+        "risk_level",
+        "rule_score",
+        "ml_score",
+        "reason_tags",
+    }
     for row in scored_df.to_dicts():
         meter_id = str(row["meter_id"])
         risk_score = float(row["risk_score"])
@@ -203,6 +213,7 @@ async def analyze_file(
         "run_id": run_id,
         "filename": filename,
         "detected_mode": detected_mode,
+        "model_version": MODEL_VERSION,
         "summary_kpis": {
             "total_meters": len(consumers_payload),
             "high_risk_count": high_cnt,
