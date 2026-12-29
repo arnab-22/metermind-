@@ -12,7 +12,17 @@ from plotly.subplots import make_subplots
 import requests
 import streamlit as st
 
-BACKEND_URL = os.getenv("BACKEND_URL", "http://localhost:8000").rstrip("/")
+def _resolve_backend_url() -> str:
+    try:
+        secret_url = st.secrets.get("BACKEND_URL")
+        if secret_url:
+            return str(secret_url).rstrip("/")
+    except Exception:
+        pass
+    return os.getenv("BACKEND_URL", "http://localhost:8000").rstrip("/")
+
+
+BACKEND_URL = _resolve_backend_url()
 
 st.set_page_config(
     page_title="MeterMind — Revenue Protection System",
