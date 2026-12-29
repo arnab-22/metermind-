@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
+from urllib.parse import urlparse
 
 import polars as pl
 
@@ -14,12 +15,24 @@ def _safe_name(value: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]", "_", value)
 
 
+def _extract_region(endpoint_url: str) -> str:
+    """Extract S3 region from Backblaze B2 endpoint hostname, else default to 'auto'."""
+    endpoint = endpoint_url.strip()
+    if "backblazeb2.com" in endpoint.lower():
+        host = urlparse(endpoint).hostname or endpoint
+        match = re.search(r"s3\.([a-z0-9-]+)\.backblazeb2\.com", host.lower())
+        if match:
+            return match.group(1)
+    return "auto"
+
+
 def _r2_storage_options() -> dict[str, str]:
+    endpoint = settings.r2_endpoint_url.strip()
     return {
         "aws_access_key_id": settings.r2_access_key_id.strip(),
         "aws_secret_access_key": settings.r2_secret_access_key.strip(),
-        "aws_endpoint_url": settings.r2_endpoint_url.strip(),
-        "aws_region": "auto",
+        "aws_endpoint_url": endpoint,
+        "aws_region": _extract_region(endpoint),
     }
 
 
