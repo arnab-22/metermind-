@@ -1,10 +1,39 @@
-"""IsolationForest anomaly scoring + deterministic 0-100 risk engine & reason tags."""
+"""Supervised ML risk scoring (daily_changeover_v1) + deterministic reason tags."""
 
 from __future__ import annotations
 
+from pathlib import Path
+
+import joblib
 import numpy as np
 import polars as pl
-from sklearn.ensemble import IsolationForest
+
+from backend.core.daily_engine import analyze_daily_data
+
+MODEL_ARTIFACT_PATH = Path(__file__).resolve().parent.parent / "models" / "daily_changeover_v1.joblib"
+
+
+def load_model_artifact(path: Path = MODEL_ARTIFACT_PATH) -> dict:
+    """Load the serialized supervised model bundle once at startup."""
+    if not path.exists():
+        raise FileNotFoundError(
+            f"Supervised model artifact not found at '{path}'. "
+            "Run 'python scripts/train_supervised_model.py' to generate it."
+        )
+    artifact = joblib.load(path)
+    required_keys = {"model", "feature_cols", "model_version"}
+    missing = required_keys - set(artifact.keys())
+    if missing:
+        raise RuntimeError(
+            f"Invalid supervised model artifact at '{path}': missing keys {sorted(missing)}"
+        )
+    return artifact
+
+
+_ARTIFACT = load_model_artifact()
+_MODEL = _ARTIFACT["model"]
+FEATURE_COLS: list[str] = list(_ARTIFACT["feature_cols"])
+MODEL_VERSION: str = str(_ARTIFACT["model_version"])
 
 
 def _classify_risk_level(score: float) -> str:
@@ -15,33 +44,19 @@ def _classify_risk_level(score: float) -> str:
     return "Low"
 
 
-def _compute_isolation_forest_scores(X: np.ndarray) -> np.ndarray | None:
-    """Return normalized anomaly scores in [0, 100], or None if n < 3."""
-    n = X.shape[0]
-    if n < 3:
-        return None
+def _predict_supervised_proba(daily_features_df: pl.DataFrame) -> np.ndarray:
+    """Return calibrated probability * 100 in [0, 100] using the saved supervised model."""
+    missing = [c for c in FEATURE_COLS if c not in daily_features_df.columns]
+    if missing:
+        raise ValueError(f"Missing required daily features for supervised scoring: {missing}")
 
-    X_clean = np.nan_to_num(X.astype(float), nan=0.0, posinf=0.0, neginf=0.0)
-
-    # If all rows are identical, IsolationForest yields uniform scores -> return zeros
-    if np.all(np.std(X_clean, axis=0) == 0.0):
-        return np.zeros(n, dtype=float)
-
-    clf = IsolationForest(
-        n_estimators=100,
-        contamination="auto",
-        random_state=42,
-    )
-    clf.fit(X_clean)
-    # Higher raw score_samples => more normal; invert so higher => more anomalous
-    raw_anomaly = -clf.score_samples(X_clean)
-    min_s, max_s = float(raw_anomaly.min()), float(raw_anomaly.max())
-    if max_s - min_s < 1e-9:
-        return np.zeros(n, dtype=float)
-    return ((raw_anomaly - min_s) / (max_s - min_s)) * 100.0
+    X = daily_features_df.select(FEATURE_COLS).fill_null(0.0).to_numpy().astype(float)
+    X = np.nan_to_num(X, nan=0.0, posinf=0.0, neginf=0.0)
+    probs = _MODEL.predict_proba(X)[:, 1] * 100.0
+    return np.clip(probs, 0.0, 100.0)
 
 
-def _score_interval_row(row: dict) -> tuple[float, list[str]]:
+def _interval_rule_score_and_tags(row: dict) -> tuple[float, list[str]]:
     tags: list[str] = []
     score = 0.0
 
@@ -52,10 +67,11 @@ def _score_interval_row(row: dict) -> tuple[float, list[str]]:
     phase_spread = float(row.get("max_phase_spread") or 0.0)
     step_count = int(row.get("step_spike_count") or 0)
 
-    # Deterministic rule weights (sum capped at 100)
     if zero_ratio >= 0.05:
         score += min(45.0, zero_ratio * 90.0)
-        tags.append(f"Active voltage with zero/baseline load ({zero_ratio * 100:.1f}% of valid intervals)")
+        tags.append(
+            f"Active voltage with zero/baseline load ({zero_ratio * 100:.1f}% of valid intervals)"
+        )
     elif zero_ratio > 0.0:
         score += zero_ratio * 40.0
 
@@ -81,7 +97,7 @@ def _score_interval_row(row: dict) -> tuple[float, list[str]]:
     return min(100.0, max(0.0, score)), tags
 
 
-def _score_daily_row(row: dict) -> tuple[float, list[str]]:
+def _daily_rule_score_and_tags(row: dict) -> tuple[float, list[str]]:
     tags: list[str] = []
     score = 0.0
 
@@ -92,7 +108,6 @@ def _score_daily_row(row: dict) -> tuple[float, list[str]]:
     max_to_mean = float(row.get("max_to_mean_ratio") or 0.0)
     mean_pf = float(row.get("mean_pf") or 0.0)
 
-    # Zero-consumption ratio & streak carry heavy weight for changeover theft
     if zero_ratio > 0.0:
         score += min(45.0, zero_ratio * 55.0)
     if max_streak >= 3:
@@ -119,8 +134,45 @@ def _score_daily_row(row: dict) -> tuple[float, list[str]]:
     return min(100.0, max(0.0, score)), tags
 
 
-def score_meters(features_df: pl.DataFrame, mode: str) -> pl.DataFrame:
-    """Combine IsolationForest and deterministic rules into 0-100 risk scores."""
+def _rollup_interval_to_daily_ml_scores(ts_df: pl.DataFrame) -> dict[str, float]:
+    """Aggregate 15-min interval kWh/kVAh to daily totals and score with supervised model."""
+    if ts_df.height == 0:
+        return {}
+
+    daily_df = (
+        ts_df.with_columns(pl.col("timestamp").dt.date().alias("date"))
+        .group_by(["meter_id", "date"])
+        .agg(
+            pl.col("Int-kWh-I").fill_null(0.0).sum().alias("daily_kwh"),
+            pl.col("Int-kVAh-I").fill_null(0.0).sum().alias("daily_kvah"),
+        )
+        .with_columns(pl.col("date").cast(pl.Datetime("us")).alias("timestamp"))
+        .select(["meter_id", "timestamp", "daily_kwh", "daily_kvah"])
+        .sort(["meter_id", "timestamp"])
+    )
+    _, daily_features = analyze_daily_data(daily_df)
+    if daily_features.height == 0:
+        return {}
+
+    probs = _predict_supervised_proba(daily_features)
+    return {
+        str(mid): float(prob)
+        for mid, prob in zip(daily_features.get_column("meter_id").to_list(), probs)
+    }
+
+
+def score_meters(
+    features_df: pl.DataFrame,
+    mode: str,
+    ts_df: pl.DataFrame | None = None,
+) -> pl.DataFrame:
+    """Compute calibrated 0-100 risk scores using the supervised ML model.
+
+    - daily_energy: risk_score = model.predict_proba(X)[:, 1] * 100
+    - interval_3phase: rolls up Int-kWh-I / Int-kVAh-I to daily totals for the
+      base supervised probability (0-100) and blends it with 15-minute
+      electrical changeover triggers (0.75 * ml_score + 0.25 * rule_score).
+    """
     if features_df.height == 0:
         return features_df.with_columns(
             pl.lit(0.0).alias("rule_score"),
@@ -129,30 +181,8 @@ def score_meters(features_df: pl.DataFrame, mode: str) -> pl.DataFrame:
             pl.lit("Low").alias("risk_level"),
             pl.lit("").alias("reason_tags"),
             pl.lit(mode).alias("detected_mode"),
+            pl.lit(MODEL_VERSION).alias("model_version"),
         )
-
-    if mode == "interval_3phase":
-        ml_cols = [
-            "zero_load_ratio",
-            "max_step_spike",
-            "mean_neutral_imbalance",
-            "recurring_flatline_hours",
-        ]
-        row_scorer = _score_interval_row
-    elif mode == "daily_energy":
-        ml_cols = [
-            "zero_day_ratio",
-            "max_zero_streak",
-            "max_toggle_spike_kwh",
-            "mean_daily_kwh",
-            "mean_pf",
-        ]
-        row_scorer = _score_daily_row
-    else:
-        raise ValueError(f"Unsupported mode: {mode}")
-
-    X = features_df.select(ml_cols).fill_null(0.0).to_numpy()
-    ml_scores = _compute_isolation_forest_scores(X)
 
     rule_scores: list[float] = []
     final_ml_scores: list[float] = []
@@ -160,21 +190,41 @@ def score_meters(features_df: pl.DataFrame, mode: str) -> pl.DataFrame:
     risk_levels: list[str] = []
     reason_tags_list: list[str] = []
 
-    for idx, row in enumerate(features_df.to_dicts()):
-        r_score, tags = row_scorer(row)
-        rule_scores.append(round(r_score, 2))
-        if ml_scores is not None:
-            m_score = float(ml_scores[idx])
-            combined = 0.70 * r_score + 0.30 * m_score
-        else:
-            m_score = 0.0
-            combined = r_score
+    if mode == "daily_energy":
+        ml_probs = _predict_supervised_proba(features_df)
+        for idx, row in enumerate(features_df.to_dicts()):
+            r_score, tags = _daily_rule_score_and_tags(row)
+            m_score = float(ml_probs[idx])
+            combined = round(min(100.0, max(0.0, m_score)), 2)
 
-        combined = round(min(100.0, max(0.0, combined)), 2)
-        final_ml_scores.append(round(m_score, 2))
-        risk_scores.append(combined)
-        risk_levels.append(_classify_risk_level(combined))
-        reason_tags_list.append("; ".join(tags))
+            rule_scores.append(round(r_score, 2))
+            final_ml_scores.append(round(m_score, 2))
+            risk_scores.append(combined)
+            risk_levels.append(_classify_risk_level(combined))
+            reason_tags_list.append("; ".join(tags))
+
+    elif mode == "interval_3phase":
+        daily_ml_map = _rollup_interval_to_daily_ml_scores(ts_df) if ts_df is not None else None
+        for row in features_df.to_dicts():
+            mid = str(row["meter_id"])
+            r_score, tags = _interval_rule_score_and_tags(row)
+
+            if daily_ml_map is not None and mid in daily_ml_map:
+                m_score = float(daily_ml_map[mid])
+                combined = 0.75 * m_score + 0.25 * r_score
+            else:
+                # Fallback if caller invoked score_meters without ts_df
+                m_score = 0.0
+                combined = r_score
+
+            combined = round(min(100.0, max(0.0, combined)), 2)
+            rule_scores.append(round(r_score, 2))
+            final_ml_scores.append(round(m_score, 2))
+            risk_scores.append(combined)
+            risk_levels.append(_classify_risk_level(combined))
+            reason_tags_list.append("; ".join(tags))
+    else:
+        raise ValueError(f"Unsupported mode: {mode}")
 
     return features_df.with_columns(
         pl.Series("rule_score", rule_scores, dtype=pl.Float64),
@@ -183,4 +233,5 @@ def score_meters(features_df: pl.DataFrame, mode: str) -> pl.DataFrame:
         pl.Series("risk_level", risk_levels, dtype=pl.Utf8),
         pl.Series("reason_tags", reason_tags_list, dtype=pl.Utf8),
         pl.lit(mode).alias("detected_mode"),
+        pl.lit(MODEL_VERSION).alias("model_version"),
     ).sort("risk_score", descending=True)
