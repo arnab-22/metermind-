@@ -22,6 +22,7 @@ def analyze_daily_data(df: pl.DataFrame) -> tuple[pl.DataFrame, pl.DataFrame]:
                 "max_zero_streak": pl.Int64,
                 "max_toggle_spike_kwh": pl.Float64,
                 "mean_daily_kwh": pl.Float64,
+                "std_daily_kwh": pl.Float64,
                 "mean_nonzero_kwh": pl.Float64,
                 "max_to_mean_ratio": pl.Float64,
                 "mean_pf": pl.Float64,
@@ -89,6 +90,7 @@ def analyze_daily_data(df: pl.DataFrame) -> tuple[pl.DataFrame, pl.DataFrame]:
             pl.col("is_anomaly").sum().cast(pl.Int64).alias("anomaly_count"),
             pl.col("toggle_spike_kwh").max().fill_null(0.0).alias("max_toggle_spike_kwh"),
             pl.col("daily_kwh").mean().fill_null(0.0).alias("mean_daily_kwh"),
+            pl.col("daily_kwh").std().fill_null(0.0).alias("std_daily_kwh"),
             pl.col("daily_kwh")
             .filter(pl.col("daily_kwh") > 0.0)
             .mean()
@@ -122,6 +124,7 @@ def analyze_daily_data(df: pl.DataFrame) -> tuple[pl.DataFrame, pl.DataFrame]:
                 "max_zero_streak",
                 "max_toggle_spike_kwh",
                 "mean_daily_kwh",
+                "std_daily_kwh",
                 "mean_nonzero_kwh",
                 "max_to_mean_ratio",
                 "mean_pf",
