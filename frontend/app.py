@@ -761,54 +761,47 @@ if active_page == "Dashboard":
                     status.update(label="Analysis failed", state="error", expanded=True)
                     st.error(f"Analysis failed: {result}")
 
-    # Show latest upload result or fetch latest persisted consumers
+    # Show only the analysis executed in the current session (past batches live in Batch History)
     last = st.session_state.get("last_upload_result")
     if last and last.get("consumers"):
         consumers_to_show = last["consumers"]
         kpis = last.get("summary_kpis", {})
         batch_badge = last.get("batch_id") or last.get("run_id")
-    else:
-        with st.spinner("Loading latest ranked consumers…"):
-            ok_c, c_data = api_get("/consumers")
-        consumers_to_show = c_data.get("consumers", []) if ok_c else []
-        kpis = {
-            "total_meters": len(consumers_to_show),
-            "high_risk_count": sum(1 for c in consumers_to_show if c.get("risk_level") == "High"),
-            "medium_risk_count": sum(1 for c in consumers_to_show if c.get("risk_level") == "Medium"),
-            "low_risk_count": sum(1 for c in consumers_to_show if c.get("risk_level") == "Low"),
-            "avg_risk_score": round(
-                sum(float(c.get("risk_score", 0.0)) for c in consumers_to_show) / len(consumers_to_show), 1
-            )
-            if consumers_to_show
-            else 0.0,
-        }
-        batch_badge = "Latest Persisted"
 
-    k1, k2, k3, k4, k5 = st.columns(5)
-    for col, lbl, val in [
-        (k1, "Total Meters", kpis.get("total_meters", 0)),
-        (k2, "High Risk", kpis.get("high_risk_count", 0)),
-        (k3, "Medium Risk", kpis.get("medium_risk_count", 0)),
-        (k4, "Low Risk", kpis.get("low_risk_count", 0)),
-        (k5, "Avg Risk Score", f"{float(kpis.get('avg_risk_score', 0.0)):.1f}"),
-    ]:
-        with col:
+        k1, k2, k3, k4, k5 = st.columns(5)
+        for col, lbl, val in [
+            (k1, "Total Meters", kpis.get("total_meters", 0)),
+            (k2, "High Risk", kpis.get("high_risk_count", 0)),
+            (k3, "Medium Risk", kpis.get("medium_risk_count", 0)),
+            (k4, "Low Risk", kpis.get("low_risk_count", 0)),
+            (k5, "Avg Risk Score", f"{float(kpis.get('avg_risk_score', 0.0)):.1f}"),
+        ]:
+            with col:
+                st.markdown(
+                    f"""
+                    <div class="mm-card">
+                        <div class="mm-kpi-label">{lbl}</div>
+                        <div class="mm-kpi-value">{val}</div>
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
+                )
+
+        hdr_l, hdr_r = st.columns([4.5, 1.1])
+        with hdr_l:
             st.markdown(
-                f"""
-                <div class="mm-card">
-                    <div class="mm-kpi-label">{lbl}</div>
-                    <div class="mm-kpi-value">{val}</div>
-                </div>
-                """,
+                f'<div class="mm-section-title">Risk Ranking Table '
+                f'<span class="mm-badge mm-badge-mode">{batch_badge}</span></div>',
                 unsafe_allow_html=True,
             )
+        with hdr_r:
+            if st.button("Clear Results", key="dashboard_clear_btn", use_container_width=True):
+                st.session_state.pop("last_upload_result", None)
+                st.rerun()
 
-    st.markdown(
-        f'<div class="mm-section-title">Risk Ranking Table '
-        f'<span class="mm-badge mm-badge-mode">{batch_badge}</span></div>',
-        unsafe_allow_html=True,
-    )
-    render_risk_table(consumers_to_show, key_prefix="dashboard")
+        render_risk_table(consumers_to_show, key_prefix="dashboard")
+    else:
+        st.caption("Upload an Excel or CSV file above to run a new analysis. Past batches are available in **Batch History**.")
 
 # ---------------------------------------------------------------------------
 # B. ANALYSIS (Unique Meter Forensic View)
