@@ -724,11 +724,14 @@ with st.sidebar:
     if ok_health:
         db_mode = health_data.get("db_mode", "local_sqlite")
         storage_mode = health_data.get("storage_mode", "local_disk")
-        model_ver = health_data.get("model_version", "supervised_v1")
+        active_models = health_data.get("active_models") or {}
+        daily_ver = active_models.get("daily_energy") or health_data.get("model_version", "supervised_v1")
+        interval_ver = active_models.get("interval_3phase") or "base_interval_v1"
         st.markdown(
             f"""
             <div class="mm-status-card">
-                <div class="mm-status-row"><span class="mm-badge mm-badge-model">Model: {model_ver}</span></div>
+                <div class="mm-status-row"><span class="mm-badge mm-badge-model" style="white-space:nowrap;">Daily: {daily_ver}</span></div>
+                <div class="mm-status-row"><span class="mm-badge mm-badge-mode" style="white-space:nowrap;">Interval: {interval_ver}</span></div>
                 <div class="mm-status-row"><span class="mm-dot-online"></span><span>API: Online ({db_mode} / {storage_mode})</span></div>
             </div>
             """,
@@ -1262,25 +1265,41 @@ elif active_page == "Tickets & Feedback":
                     st.caption("No model history entries found.")
                 else:
                     for entry in hist_items:
-                        hc1, hc2, hc3, hc4 = st.columns([2.2, 1.3, 2.0, 1.1])
+                        hc1, hc2, hc3, hc4 = st.columns([2.9, 1.1, 2.3, 1.0])
                         is_act = bool(entry.get("is_active"))
                         badge_html = (
-                            '<span class="mm-badge mm-badge-low">Active</span>'
+                            '<span class="mm-badge mm-badge-low" style="white-space:nowrap;">Active</span>'
                             if is_act
-                            else '<span class="mm-badge mm-badge-mode">Inactive</span>'
+                            else '<span class="mm-badge mm-badge-mode" style="white-space:nowrap;">Inactive</span>'
                         )
                         metrics_e = entry.get("metrics") or {}
-                        acc_str = f"Acc: {metrics_e['accuracy']}" if "accuracy" in metrics_e else metrics_e.get("note", "—")
+                        if "accuracy" in metrics_e:
+                            n_base = metrics_e.get("base_samples_used")
+                            n_fb = metrics_e.get("feedback_count")
+                            if n_base is not None and n_fb is not None:
+                                desc = f"Train Acc: {metrics_e['accuracy']:.2f} (n={int(n_base) + int(n_fb)})"
+                            elif n_fb is not None:
+                                desc = f"Train Acc: {metrics_e['accuracy']:.2f} (fb={int(n_fb)})"
+                            else:
+                                desc = f"Train Acc: {metrics_e['accuracy']:.2f}"
+                        else:
+                            desc = str(metrics_e.get("note") or "").strip()
+
+                        raw_ts = (entry.get("created_at") or "").strip()
+                        ts_label = f"{raw_ts[:19].replace('T', ' ')} UTC" if raw_ts else ""
+                        meta_line = " · ".join(part for part in [desc, ts_label] if part)
+
                         with hc1:
                             st.markdown(
-                                f"**{entry['version']}** · `{entry['model_mode']}` {badge_html}",
+                                f'<div style="display:flex;align-items:center;gap:0.4rem;white-space:nowrap;flex-wrap:nowrap;">'
+                                f'<strong>{entry["version"]}</strong> · <code>{entry["model_mode"]}</code> {badge_html}'
+                                f'</div>',
                                 unsafe_allow_html=True,
                             )
                         with hc2:
                             st.caption(f"{entry.get('storage_backend', '—')}")
                         with hc3:
-                            ts_str = (entry.get("created_at") or "")[:19].replace("T", " ")
-                            st.caption(f"{acc_str} · {ts_str}")
+                            st.caption(meta_line or "—")
                         with hc4:
                             if not is_act:
                                 if st.button(

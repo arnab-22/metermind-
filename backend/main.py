@@ -28,7 +28,12 @@ from backend.core.ingestion import (
     run_smart_ingestion,
 )
 from backend.core.interval_engine import analyze_interval_data
-from backend.core.ml_scoring import EXPECTED_FEATURE_COLS, get_model_version, score_meters
+from backend.core.ml_scoring import (
+    EXPECTED_FEATURE_COLS,
+    get_interval_model_info,
+    get_model_version,
+    score_meters,
+)
 from backend.db import (
     AnalysisRun,
     ConsumerRisk,
@@ -129,10 +134,16 @@ def _serialize_consumer(row: ConsumerRisk) -> dict[str, Any]:
 
 @app.get("/health")
 def health_check():
+    daily_ver = get_model_version()
+    interval_ver = get_interval_model_info().get("model_version") or "base_interval_v1"
     return {
         "status": "ok",
         "service": "metermind-api",
-        "model_version": get_model_version(),
+        "model_version": daily_ver,
+        "active_models": {
+            "daily_energy": daily_ver,
+            "interval_3phase": interval_ver,
+        },
         "db_mode": "cloud_postgres" if settings.use_cloud_db else "local_sqlite",
         "storage_mode": settings.storage_backend_label,
     }

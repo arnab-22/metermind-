@@ -1275,10 +1275,14 @@ class TestProductionDurability:
         client, TestingSession, app, test_engine, _ = self._make_isolated_env(tmp_path, monkeypatch)
         monkeypatch.setenv("METERMIND_API_KEY", "super-secret-key")
         try:
-            # GET /health stays 200 and reports live backblaze_b2 label
+            # GET /health stays 200, preserves model_version, exposes active_models, and reports live backblaze_b2 label
             h = client.get("/health")
             assert h.status_code == 200
-            assert h.json()["storage_mode"] == "backblaze_b2"
+            h_json = h.json()
+            assert h_json["storage_mode"] == "backblaze_b2"
+            assert "model_version" in h_json
+            assert "active_models" in h_json
+            assert set(h_json["active_models"].keys()) == {"daily_energy", "interval_3phase"}
 
             # Mutating endpoints return 401 without key or with wrong key
             assert client.post("/model/retrain").status_code == 401
