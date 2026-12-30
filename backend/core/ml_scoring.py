@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 
 import joblib
@@ -44,10 +45,45 @@ def load_model_artifact(path: Path = MODEL_ARTIFACT_PATH) -> dict:
     return artifact
 
 
+_LOCK = threading.RLock()
 _ARTIFACT = load_model_artifact()
 _MODEL = _ARTIFACT["model"]
 FEATURE_COLS: list[str] = list(_ARTIFACT["feature_cols"])
 MODEL_VERSION: str = str(_ARTIFACT["model_version"])
+_ACTIVE_ARTIFACT_PATH: Path = MODEL_ARTIFACT_PATH
+_TRAINED_AT: str | None = _ARTIFACT.get("trained_at")
+
+
+def reload_active_model(path: Path | None = None) -> dict:
+    """Atomically reload the active supervised model artifact in memory."""
+    global _ARTIFACT, _MODEL, FEATURE_COLS, MODEL_VERSION, _ACTIVE_ARTIFACT_PATH, _TRAINED_AT
+    target_path = Path(path).resolve() if path is not None else MODEL_ARTIFACT_PATH
+    artifact = load_model_artifact(target_path)
+    with _LOCK:
+        _ARTIFACT = artifact
+        _MODEL = artifact["model"]
+        FEATURE_COLS = list(artifact["feature_cols"])
+        MODEL_VERSION = str(artifact["model_version"])
+        _ACTIVE_ARTIFACT_PATH = target_path
+        _TRAINED_AT = artifact.get("trained_at")
+    return get_active_model_info()
+
+
+def get_model_version() -> str:
+    """Return the currently loaded model version string."""
+    with _LOCK:
+        return MODEL_VERSION
+
+
+def get_active_model_info() -> dict:
+    """Return metadata for the currently loaded model."""
+    with _LOCK:
+        return {
+            "model_version": MODEL_VERSION,
+            "trained_at": _TRAINED_AT,
+            "artifact_path": str(_ACTIVE_ARTIFACT_PATH),
+            "feature_cols": list(FEATURE_COLS),
+        }
 
 
 def _classify_risk_level(score: float) -> str:
@@ -70,7 +106,8 @@ def _predict_supervised_proba(daily_features_df: pl.DataFrame) -> np.ndarray:
         .to_numpy()
     )
     X = np.nan_to_num(X, nan=0.0, posinf=0.0, neginf=0.0)
-    probs = _MODEL.predict_proba(X)[:, 1] * 100.0
+    with _LOCK:
+        probs = _MODEL.predict_proba(X)[:, 1] * 100.0
     return np.clip(probs, 0.0, 100.0)
 
 
@@ -191,6 +228,7 @@ def score_meters(
       base supervised probability (0-100) and blends it with 15-minute
       electrical changeover triggers (0.75 * ml_score + 0.25 * rule_score).
     """
+    current_version = get_model_version()
     if features_df.height == 0:
         return features_df.with_columns(
             pl.lit(0.0).alias("rule_score"),
@@ -199,7 +237,7 @@ def score_meters(
             pl.lit("Low").alias("risk_level"),
             pl.lit("").alias("reason_tags"),
             pl.lit(mode).alias("detected_mode"),
-            pl.lit(MODEL_VERSION).alias("model_version"),
+            pl.lit(current_version).alias("model_version"),
         )
 
     rule_scores: list[float] = []
@@ -251,5 +289,5 @@ def score_meters(
         pl.Series("risk_level", risk_levels, dtype=pl.Utf8),
         pl.Series("reason_tags", reason_tags_list, dtype=pl.Utf8),
         pl.lit(mode).alias("detected_mode"),
-        pl.lit(MODEL_VERSION).alias("model_version"),
+        pl.lit(current_version).alias("model_version"),
     ).sort("risk_score", descending=True)

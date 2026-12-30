@@ -669,9 +669,8 @@ with st.sidebar:
         st.markdown(
             f"""
             <div class="mm-status-card">
-                <div class="mm-status-row"><span class="mm-badge mm-badge-model">Model: Supervised ML (v1)</span></div>
+                <div class="mm-status-row"><span class="mm-badge mm-badge-model">Model: {model_ver}</span></div>
                 <div class="mm-status-row"><span class="mm-dot-online"></span><span>API: Online ({db_mode} / {storage_mode})</span></div>
-                <div style="margin-top:0.2rem;color:var(--mm-muted);font-size:0.72rem;">Artifact: <code>{model_ver}</code></div>
             </div>
             """,
             unsafe_allow_html=True,
@@ -981,8 +980,58 @@ elif active_page == "Tickets & Feedback":
         unsafe_allow_html=True,
     )
 
-    with st.spinner("Loading high-risk tickets & feedback…"):
+    with st.spinner("Loading model feedback loop & high-risk tickets…"):
+        ok_m, m_data = api_get("/model/feedback-status")
         ok_t, t_data = api_get("/tickets")
+
+    if ok_m:
+        with st.container(border=True):
+            st.markdown('<div class="mm-section-title" style="margin-top:0;">Model Feedback Loop</div>', unsafe_allow_html=True)
+            mf1, mf2, mf3, mf4 = st.columns([1.4, 1.8, 1.5, 1.4])
+            with mf1:
+                st.markdown(
+                    f'<div class="mm-kpi-label">Active Model Version</div>'
+                    f'<div style="margin-top:0.2rem;"><span class="mm-badge mm-badge-model">{m_data.get("active_model_version", "supervised_v1")}</span></div>',
+                    unsafe_allow_html=True,
+                )
+            with mf2:
+                st.markdown(
+                    f'<div class="mm-kpi-label">Verified Field Labels</div>'
+                    f'<div style="font-size:0.95rem;font-weight:700;margin-top:0.15rem;">'
+                    f'{m_data.get("theft_confirmed", 0)} Confirmed Theft · {m_data.get("false_positives", 0)} False Positives</div>',
+                    unsafe_allow_html=True,
+                )
+            with mf3:
+                ready_cnt = int(m_data.get("ready_daily_feedback", 0))
+                new_cnt = int(m_data.get("new_labels_since_last_train", 0))
+                st.markdown(
+                    f'<div class="mm-kpi-label">Ready for Retrain (Daily)</div>'
+                    f'<div style="font-size:0.95rem;font-weight:700;margin-top:0.15rem;">'
+                    f'{ready_cnt} ready ({new_cnt} new)</div>',
+                    unsafe_allow_html=True,
+                )
+            with mf4:
+                if st.button(
+                    "Retrain Model Now",
+                    key="retrain_model_btn",
+                    type="primary",
+                    use_container_width=True,
+                ):
+                    with st.spinner("Retraining supervised model with verified field feedback..."):
+                        ok_ret, ret_res = api_post_json("/model/retrain", {}, timeout=90)
+                    if ok_ret:
+                        metrics = ret_res.get("metrics", {})
+                        st.success(
+                            f"Hot-reloaded **{ret_res['model_version']}** using "
+                            f"**{ret_res['feedback_samples_used']}** verified feedback samples "
+                            f"(Acc: `{metrics.get('accuracy')}`, Recall: `{metrics.get('recall')}`, "
+                            f"Base OK Acc: `{metrics.get('base_ok_accuracy')}`)."
+                        )
+                        # Refresh sidebar health badge with new active model_version
+                        st.session_state["health_cache"] = api_get("/health", timeout=20)
+                        st.rerun()
+                    else:
+                        st.warning(f"Retraining skipped: {ret_res}")
 
     if not ok_t:
         st.error(f"Failed to load tickets: {t_data}")

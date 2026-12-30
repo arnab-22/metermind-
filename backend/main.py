@@ -19,8 +19,16 @@ from backend.config import settings
 from backend.core.daily_engine import analyze_daily_data
 from backend.core.ingestion import ingest_and_standardize
 from backend.core.interval_engine import analyze_interval_data
-from backend.core.ml_scoring import MODEL_VERSION, score_meters
-from backend.db import AnalysisRun, ConsumerRisk, MeterTicketFeedback, get_db, init_db
+from backend.core.ml_scoring import EXPECTED_FEATURE_COLS, get_model_version, score_meters
+from backend.db import (
+    AnalysisRun,
+    ConsumerRisk,
+    MeterFeatureSnapshot,
+    MeterTicketFeedback,
+    get_db,
+    init_db,
+)
+from backend.retrain import get_feedback_status, retrain_daily_model
 from backend.storage import read_meter_timeseries, save_parquet
 
 
@@ -81,7 +89,7 @@ def health_check():
     return {
         "status": "ok",
         "service": "metermind-api",
-        "model_version": MODEL_VERSION,
+        "model_version": get_model_version(),
         "db_mode": "cloud_postgres" if settings.use_cloud_db else "local_sqlite",
         "storage_mode": "cloudflare_r2" if settings.use_cloud_storage else "local_parquet",
     }
@@ -159,6 +167,22 @@ async def analyze_file(
 
         metrics = {k: _clean_json_value(v) for k, v in row.items() if k not in meta_cols}
 
+        # Persist exact feature snapshot for closed-loop retraining
+        if detected_mode == "daily_energy":
+            snapshot_features = {col: metrics.get(col, 0.0) for col in EXPECTED_FEATURE_COLS}
+        else:
+            snapshot_features = dict(metrics)
+
+        db.add(
+            MeterFeatureSnapshot(
+                run_id=run_id,
+                meter_id=meter_id,
+                detected_mode=detected_mode,
+                features_json=snapshot_features,
+                created_at=now,
+            )
+        )
+
         existing = db.query(ConsumerRisk).filter(ConsumerRisk.meter_id == meter_id).first()
         if existing:
             existing.detected_mode = detected_mode
@@ -235,7 +259,7 @@ async def analyze_file(
         "run_id": run_id,
         "filename": filename,
         "detected_mode": detected_mode,
-        "model_version": MODEL_VERSION,
+        "model_version": get_model_version(),
         "summary_kpis": {
             "total_meters": len(consumers_payload),
             "high_risk_count": high_cnt,
@@ -489,6 +513,26 @@ def update_ticket(payload: TicketUpdateRequest, db: Session = Depends(get_db)):
         "notes": ticket.notes,
         "updated_at": ticket.updated_at.isoformat() if ticket.updated_at else None,
     }
+
+
+@app.get("/model/feedback-status")
+def model_feedback_status(db: Session = Depends(get_db)):
+    """Return active model version and readiness of verified field feedback."""
+    return get_feedback_status(db)
+
+
+@app.post("/model/retrain")
+def trigger_model_retrain(db: Session = Depends(get_db)):
+    """Retrain the daily supervised classifier with verified field feedback and hot-reload."""
+    try:
+        result = retrain_daily_model(db)
+        return result
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Model retraining failed: {exc}") from exc
 
 
 @app.get("/consumers/{meter_id}/timeseries")

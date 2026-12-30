@@ -378,3 +378,123 @@ class TestTicketsAndBatchEndpoints:
         finally:
             app.dependency_overrides.clear()
             test_engine.dispose()
+
+
+class TestClosedLoopRetraining:
+    def test_snapshot_feedback_retrain_and_hot_reload(self, tmp_path, monkeypatch):
+        from fastapi.testclient import TestClient
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import sessionmaker
+
+        import backend.retrain as retrain_mod
+        from backend.core.ml_scoring import EXPECTED_FEATURE_COLS, MODEL_ARTIFACT_PATH, reload_active_model
+        from backend.db import Base, MeterFeatureSnapshot, ModelTrainingRun, get_db
+        from backend.main import app
+
+        suspect_path = WORKSPACE_ROOT / "suspect meter data.xlsx"
+        if not suspect_path.exists():
+            pytest.skip("suspect meter data.xlsx not present")
+
+        db_file = tmp_path / "test_retrain.db"
+        test_engine = create_engine(
+            f"sqlite:///{db_file.as_posix()}",
+            connect_args={"check_same_thread": False},
+        )
+        TestingSession = sessionmaker(autocommit=False, autoflush=False, bind=test_engine)
+        Base.metadata.create_all(bind=test_engine)
+
+        def _override_get_db():
+            db = TestingSession()
+            try:
+                yield db
+            finally:
+                db.close()
+
+        # Save retrained artifact and parquet into tmp_path so repo/cloud stay clean
+        import backend.main as main_mod
+        monkeypatch.setattr(retrain_mod, "MODELS_DIR", tmp_path / "models")
+
+        def _fake_save_parquet(df, run_id: str, mode: str) -> str:
+            p = tmp_path / "parquet" / mode / f"{run_id}.parquet"
+            p.parent.mkdir(parents=True, exist_ok=True)
+            df.write_parquet(p)
+            return str(p)
+
+        monkeypatch.setattr(main_mod, "save_parquet", _fake_save_parquet)
+        app.dependency_overrides[get_db] = _override_get_db
+        try:
+            client = TestClient(app)
+
+            # 1. Analyze daily_energy file -> persists exact 6-feature snapshots
+            with open(suspect_path, "rb") as f:
+                r = client.post(
+                    "/analyze",
+                    files={
+                        "file": (
+                            "suspect meter data.xlsx",
+                            f,
+                            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        )
+                    },
+                )
+            assert r.status_code == 200
+            data = r.json()
+            assert data["detected_mode"] == "daily_energy"
+            top_meter = data["consumers"][0]["meter_id"]
+
+            check_db = TestingSession()
+            snaps = check_db.query(MeterFeatureSnapshot).filter(MeterFeatureSnapshot.meter_id == top_meter).all()
+            assert len(snaps) == 1
+            assert set(EXPECTED_FEATURE_COLS).issubset(set(snaps[0].features_json.keys()))
+            check_db.close()
+
+            # 2. Retrain before any verified feedback returns clear 400
+            r_empty = client.post("/model/retrain")
+            assert r_empty.status_code == 400
+            assert "at least 1 verified" in r_empty.json()["detail"].lower()
+
+            # 3. Log verified feedback via /tickets/update
+            fb = client.post(
+                "/tickets/update",
+                json={
+                    "meter_id": top_meter,
+                    "raise_ticket": True,
+                    "inspection_status": "Completed",
+                    "feedback_label": "Booked as Theft",
+                },
+            )
+            assert fb.status_code == 200
+            assert fb.json()["feedback_label"] == "Booked as Theft"
+
+            # 4. Feedback status reports 1 ready sample
+            st_resp = client.get("/model/feedback-status")
+            assert st_resp.status_code == 200
+            st_json = st_resp.json()
+            assert st_json["theft_confirmed"] == 1
+            assert st_json["ready_daily_feedback"] == 1
+            assert st_json["new_labels_since_last_train"] == 1
+
+            # 5. Retrain & hot-reload
+            ret = client.post("/model/retrain")
+            assert ret.status_code == 200
+            ret_json = ret.json()
+            assert ret_json["model_version"] == "supervised_v1.1"
+            assert ret_json["feedback_samples_used"] == 1
+            assert ret_json["theft_count"] == 1
+            assert ret_json["metrics"]["accuracy"] >= 0.70
+
+            # /health immediately reflects the hot-reloaded version
+            h = client.get("/health")
+            assert h.status_code == 200
+            assert h.json()["model_version"] == "supervised_v1.1"
+
+            # Training run recorded in DB
+            check_db = TestingSession()
+            runs = check_db.query(ModelTrainingRun).all()
+            assert len(runs) == 1
+            assert runs[0].model_version == "supervised_v1.1"
+            check_db.close()
+        finally:
+            app.dependency_overrides.clear()
+            reload_active_model(MODEL_ARTIFACT_PATH)
+            test_engine.dispose()

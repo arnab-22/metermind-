@@ -72,6 +72,30 @@ class MeterTicketFeedback(Base):
     updated_at = Column(DateTime, nullable=False, default=lambda: datetime.now(timezone.utc))
 
 
+class MeterFeatureSnapshot(Base):
+    __tablename__ = "meter_feature_snapshots"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    run_id = Column(String(64), nullable=False, index=True)
+    meter_id = Column(String(128), nullable=False, index=True)
+    detected_mode = Column(String(32), nullable=False, index=True)
+    features_json = Column(JSON, nullable=False, default=dict)
+    created_at = Column(DateTime, nullable=False, default=lambda: datetime.now(timezone.utc))
+
+
+class ModelTrainingRun(Base):
+    __tablename__ = "model_training_runs"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    model_version = Column(String(64), unique=True, nullable=False, index=True)
+    artifact_path = Column(String(512), nullable=False)
+    feedback_count = Column(Integer, nullable=False, default=0)
+    theft_count = Column(Integer, nullable=False, default=0)
+    false_positive_count = Column(Integer, nullable=False, default=0)
+    metrics_json = Column(JSON, nullable=False, default=dict)
+    trained_at = Column(DateTime, nullable=False, default=lambda: datetime.now(timezone.utc))
+
+
 _connect_args = {}
 if not settings.use_cloud_db:
     _connect_args = {"check_same_thread": False}
