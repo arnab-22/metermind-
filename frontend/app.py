@@ -46,6 +46,8 @@ def _auth_headers() -> dict[str, str]:
 def _format_http_error(resp: requests.Response) -> str:
     if resp.status_code == 401:
         return "Unauthorized (401): Missing or invalid API key. Check METERMIND_API_KEY in Streamlit secrets."
+    if resp.status_code == 413:
+        return "File too large (413): Upload exceeds the server's maximum allowed file size limit."
     try:
         return resp.json().get("detail", resp.text)
     except Exception:

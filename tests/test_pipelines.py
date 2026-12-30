@@ -1400,3 +1400,86 @@ class TestLowRamExcelIngestion:
 
         after = set(Path(tempfile.gettempdir()).glob("*.csv"))
         assert after - before == set()
+
+    def test_native_excel_dates_and_int_meter_id_parity(self, tmp_path):
+        from datetime import date as dt_date
+        import openpyxl
+        from backend.core.ingestion import _read_excel_calamine_with_meta, _read_excel_fallback_openpyxl
+
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.append(["meter_id", "timestamp", "Vavg", "Iavg", "Int-kWh-I"])
+        ws.append([10045, datetime(2026, 12, 1, 14, 30, 0), 230.5, 2.1, 0.25])
+        ws.append([10046, dt_date(2026, 12, 2), None, "", 0.30])
+        xlsx_path = tmp_path / "parity.xlsx"
+        wb.save(xlsx_path)
+        wb.close()
+
+        df_cal, _ = _read_excel_calamine_with_meta(xlsx_path)
+        df_opx = _read_excel_fallback_openpyxl(xlsx_path)
+        assert df_cal.columns == df_opx.columns
+        assert df_cal["meter_id"].to_list() == df_opx["meter_id"].to_list() == ["10045", "10046"]
+        assert df_cal["timestamp"].to_list() == df_opx["timestamp"].to_list()
+
+    def test_openpyxl_blank_banner_ragged_and_duplicate_headers(self, tmp_path):
+        import openpyxl
+        from backend.core.ingestion import _read_excel_fallback_openpyxl
+
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.append(["Utility Banner"])
+        ws.append([""])
+        ws.append(["meter_id", "timestamp", None, "Vavg", "Vavg"])
+        ws.append(["M1", "2026-12-01 00:00:00"])  # shorter ragged row
+        ws.append(["M2", "2026-12-01 00:15:00", "mid", 230.0, 231.0, "overflow"])  # longer ragged row
+        xlsx_path = tmp_path / "ragged.xlsx"
+        wb.save(xlsx_path)
+        wb.close()
+
+        df = _read_excel_fallback_openpyxl(xlsx_path)
+        assert df.columns == ["meter_id", "timestamp", "col_2", "Vavg", "Vavg_2"]
+        assert df.height == 2
+        assert df["Vavg"][0] is None
+        assert float(df["Vavg"][1]) == pytest.approx(230.0)
+
+    def test_zero_byte_upload_returns_400_no_temp_leak(self):
+        import tempfile
+        from fastapi.testclient import TestClient
+        from backend.main import app
+
+        before = set(Path(tempfile.gettempdir()).glob("*.csv"))
+        client = TestClient(app)
+        r = client.post("/analyze", files={"file": ("empty.csv", b"", "text/csv")})
+        assert r.status_code in {400, 422}
+        after = set(Path(tempfile.gettempdir()).glob("*.csv"))
+        assert after - before == set()
+
+    def test_legacy_xls_fallback_returns_400_not_500(self, tmp_path, monkeypatch):
+        import fastexcel
+        from fastapi.testclient import TestClient
+        from backend.main import app
+
+        def _boom(_path):
+            raise RuntimeError("xls parse error")
+
+        monkeypatch.setattr(fastexcel, "read_excel", _boom)
+        client = TestClient(app)
+        r = client.post("/analyze", files={"file": ("legacy.xls", b"\xd0\xcf\x11\xe0fake-xls", "application/vnd.ms-excel")})
+        assert r.status_code in {400, 422}
+        assert "re-save" in r.json()["detail"].lower() or ".xlsx" in r.json()["detail"].lower()
+
+    def test_missing_api_key_returns_401_no_temp_leak(self, monkeypatch):
+        import tempfile
+        from fastapi.testclient import TestClient
+        from backend.main import app
+
+        monkeypatch.setenv("METERMIND_API_KEY", "secret-123")
+        before = set(Path(tempfile.gettempdir()).glob("*.csv"))
+        client = TestClient(app)
+        r = client.post(
+            "/analyze",
+            files={"file": ("unauth.csv", b"meter_id,timestamp,daily_kwh\nM1,2026-12-01,10\n", "text/csv")},
+        )
+        assert r.status_code == 401
+        after = set(Path(tempfile.gettempdir()).glob("*.csv"))
+        assert after - before == set()

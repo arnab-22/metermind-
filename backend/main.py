@@ -21,6 +21,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import desc
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from backend.config import settings
 from backend.core.daily_engine import analyze_daily_data
@@ -218,7 +219,7 @@ async def analyze_file(
         # Look up saved vendor mapping profile by SHA-256 header signature
         saved_map: dict[str, str] | None = None
         try:
-            preview_df = load_dataframe(tmp_path, filename=filename)
+            preview_df = await run_in_threadpool(load_dataframe, tmp_path, filename=filename)
             file_headers = set(preview_df.columns)
             header_sig = compute_header_signature(list(preview_df.columns))
             del preview_df
@@ -261,7 +262,8 @@ async def analyze_file(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         try:
-            ingestion = run_smart_ingestion(
+            ingestion = await run_in_threadpool(
+                run_smart_ingestion,
                 tmp_path,
                 filename=filename,
                 saved_mapping=saved_map,

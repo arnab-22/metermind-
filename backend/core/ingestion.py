@@ -240,7 +240,16 @@ def _detect_best_sheet_and_header_calamine(
     best_header_row = 0
     best_score = -1
 
-    for sheet in sheet_names[: max(1, settings.max_excel_sheets_peek)]:
+    peek_cap = max(1, settings.max_excel_sheets_peek)
+    if len(sheet_names) > peek_cap:
+        logger.warning(
+            "Workbook '%s' has %d sheets; peeking only the first %d.",
+            path.name,
+            len(sheet_names),
+            peek_cap,
+        )
+
+    for sheet in sheet_names[:peek_cap]:
         try:
             prev = pl.read_excel(
                 path,
@@ -295,9 +304,25 @@ def _read_excel_calamine_with_meta(path: Path) -> tuple[pl.DataFrame, str]:
     return df, "calamine"
 
 
+def _format_excel_cell(val: Any) -> str | None:
+    if val is None or val == "":
+        return None
+    if isinstance(val, datetime):
+        return val.strftime("%Y-%m-%d %H:%M:%S")
+    if isinstance(val, date):
+        return datetime(val.year, val.month, val.day).strftime("%Y-%m-%d %H:%M:%S")
+    return str(val)
+
+
 def _read_excel_fallback_openpyxl(source: Union[bytes, Path]) -> pl.DataFrame:
     """Fallback streaming read-only Excel reader using openpyxl."""
     import openpyxl
+
+    if isinstance(source, Path) and source.suffix.lower() == ".xls":
+        raise ValueError(
+            "Legacy binary .xls format is not supported by the openpyxl fallback. "
+            "Please re-save the file as .xlsx or .csv and re-upload."
+        )
 
     wb = openpyxl.load_workbook(
         io.BytesIO(source) if isinstance(source, bytes) else str(source),
@@ -305,18 +330,35 @@ def _read_excel_fallback_openpyxl(source: Union[bytes, Path]) -> pl.DataFrame:
         data_only=True,
     )
     try:
-        sheet_names = wb.sheetnames[: max(1, settings.max_excel_sheets_peek)]
-        if not sheet_names:
-            raise ValueError("Excel workbook contains no worksheets.")
+        peek_cap = max(1, settings.max_excel_sheets_peek)
+        all_names = list(wb.sheetnames)
+        if len(all_names) > peek_cap:
+            logger.warning(
+                "openpyxl fallback: workbook has %d sheets; peeking only the first %d.",
+                len(all_names),
+                peek_cap,
+            )
+
+        # Skip non-worksheet tabs (e.g., chartsheets) safely
+        worksheet_names = [
+            name for name in all_names if hasattr(wb[name], "iter_rows")
+        ][:peek_cap]
+        if not worksheet_names:
+            raise ValueError("Excel workbook contains no readable worksheets.")
 
         # Preview top rows of each sheet to select target sheet and header row
         preview_rows = max(5, settings.excel_preview_rows)
-        best_sheet = sheet_names[0]
+        best_sheet = worksheet_names[0]
         best_header_row = 0
         best_score = -1
 
-        for sname in sheet_names:
+        for sname in worksheet_names:
             ws_prev = wb[sname]
+            if hasattr(ws_prev, "reset_dimensions"):
+                try:
+                    ws_prev.reset_dimensions()
+                except Exception:
+                    pass
             for r_idx, row in enumerate(ws_prev.iter_rows(values_only=True)):
                 if r_idx >= preview_rows:
                     break
@@ -329,6 +371,11 @@ def _read_excel_fallback_openpyxl(source: Union[bytes, Path]) -> pl.DataFrame:
                     best_header_row = r_idx
 
         ws = wb[best_sheet]
+        if hasattr(ws, "reset_dimensions"):
+            try:
+                ws.reset_dimensions()
+            except Exception:
+                pass
         rows_iter = ws.iter_rows(values_only=True)
         header_row = None
         for r_idx, row in enumerate(rows_iter):
@@ -345,7 +392,7 @@ def _read_excel_fallback_openpyxl(source: Union[bytes, Path]) -> pl.DataFrame:
                 continue
             for i, col_name in enumerate(headers):
                 val = row[i] if i < len(row) else None
-                col_data[col_name].append(None if val is None else str(val))
+                col_data[col_name].append(_format_excel_cell(val))
 
         if not col_data[headers[0]]:
             return pl.DataFrame(schema={h: pl.Utf8 for h in headers})
@@ -401,7 +448,10 @@ def load_dataframe_with_meta(
                 engine_used = "openpyxl_fallback"
         elif ext == ".csv":
             try:
-                df = pl.read_csv(read_path, infer_schema_length=0, ignore_errors=True)
+                try:
+                    df = pl.read_csv(read_path, infer_schema_length=0, ignore_errors=True, encoding="utf8")
+                except Exception:
+                    df = pl.read_csv(read_path, infer_schema_length=0, ignore_errors=True, encoding="utf8-lossy")
                 df = df.rename(dict(zip(df.columns, _deduplicate_headers(df.columns))))
                 engine_used = "csv"
             except Exception as exc:
