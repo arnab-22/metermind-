@@ -58,6 +58,20 @@ class ConsumerRisk(Base):
     updated_at = Column(DateTime, nullable=False, default=lambda: datetime.now(timezone.utc))
 
 
+class MeterTicketFeedback(Base):
+    __tablename__ = "meter_tickets_feedback"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    meter_id = Column(String(128), unique=True, nullable=False, index=True)
+    run_id = Column(String(64), nullable=False, index=True)
+    risk_score = Column(Float, nullable=False, default=0.0)
+    ticket_id = Column(String(32), unique=True, nullable=True, index=True)
+    inspection_status = Column(String(32), nullable=False, default="Pending")
+    feedback_label = Column(String(32), nullable=True)
+    notes = Column(Text, nullable=False, default="")
+    updated_at = Column(DateTime, nullable=False, default=lambda: datetime.now(timezone.utc))
+
+
 _connect_args = {}
 if not settings.use_cloud_db:
     _connect_args = {"check_same_thread": False}

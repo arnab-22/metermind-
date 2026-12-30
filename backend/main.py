@@ -11,6 +11,7 @@ from typing import Any
 
 from fastapi import Depends, FastAPI, File, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
 from sqlalchemy import desc
 from sqlalchemy.orm import Session
 
@@ -19,7 +20,7 @@ from backend.core.daily_engine import analyze_daily_data
 from backend.core.ingestion import ingest_and_standardize
 from backend.core.interval_engine import analyze_interval_data
 from backend.core.ml_scoring import MODEL_VERSION, score_meters
-from backend.db import AnalysisRun, ConsumerRisk, get_db, init_db
+from backend.db import AnalysisRun, ConsumerRisk, MeterTicketFeedback, get_db, init_db
 from backend.storage import read_meter_timeseries, save_parquet
 
 
@@ -202,23 +203,23 @@ async def analyze_file(
             }
         )
 
-    db.add(
-        AnalysisRun(
-            run_id=run_id,
-            filename=filename,
-            detected_mode=detected_mode,
-            meter_count=len(consumers_payload),
-            high_risk_count=high_cnt,
-            medium_risk_count=med_cnt,
-            low_risk_count=low_cnt,
-            total_rows=int(meta.get("clean_rows", clean_df.height)),
-            dropped_rows=int(meta.get("dropped_rows", 0)),
-            storage_path=storage_path,
-            created_at=now,
-        )
+    run_record = AnalysisRun(
+        run_id=run_id,
+        filename=filename,
+        detected_mode=detected_mode,
+        meter_count=len(consumers_payload),
+        high_risk_count=high_cnt,
+        medium_risk_count=med_cnt,
+        low_risk_count=low_cnt,
+        total_rows=int(meta.get("clean_rows", clean_df.height)),
+        dropped_rows=int(meta.get("dropped_rows", 0)),
+        storage_path=storage_path,
+        created_at=now,
     )
+    db.add(run_record)
     try:
         db.commit()
+        db.refresh(run_record)
     except Exception as exc:
         db.rollback()
         raise HTTPException(status_code=500, detail=f"Failed to save analysis results: {exc}") from exc
@@ -230,6 +231,7 @@ async def analyze_file(
     )
 
     return {
+        "batch_id": _format_batch_id(run_record),
         "run_id": run_id,
         "filename": filename,
         "detected_mode": detected_mode,
@@ -263,6 +265,38 @@ def list_consumers(
     }
 
 
+def _format_batch_id(run: AnalysisRun) -> str:
+    year = run.created_at.year if run.created_at else datetime.now(timezone.utc).year
+    return f"BATCH-{year}-{int(run.id):03d}"
+
+
+def _next_ticket_id(db: Session) -> str:
+    existing = (
+        db.query(MeterTicketFeedback.ticket_id)
+        .filter(MeterTicketFeedback.ticket_id.is_not(None))
+        .all()
+    )
+    max_num = 1000
+    for (tid,) in existing:
+        if tid and tid.startswith("TK-"):
+            suffix = tid[3:]
+            if suffix.isdigit():
+                max_num = max(max_num, int(suffix))
+    return f"TK-{max_num + 1}"
+
+
+VALID_INSPECTION_STATUSES = {"Pending", "Dispatched", "Completed"}
+VALID_FEEDBACK_LABELS = {"Booked as Theft", "False Positive", ""}
+
+
+class TicketUpdateRequest(BaseModel):
+    meter_id: str = Field(..., min_length=1, max_length=128)
+    raise_ticket: bool = False
+    inspection_status: str | None = None
+    feedback_label: str | None = None
+    notes: str | None = None
+
+
 @app.get("/runs")
 def list_runs(db: Session = Depends(get_db)):
     rows = db.query(AnalysisRun).order_by(desc(AnalysisRun.created_at)).limit(100).all()
@@ -270,6 +304,7 @@ def list_runs(db: Session = Depends(get_db)):
         "count": len(rows),
         "runs": [
             {
+                "batch_id": _format_batch_id(r),
                 "run_id": r.run_id,
                 "filename": r.filename,
                 "detected_mode": r.detected_mode,
@@ -283,6 +318,176 @@ def list_runs(db: Session = Depends(get_db)):
             }
             for r in rows
         ],
+    }
+
+
+@app.get("/runs/{run_id}")
+def get_run_report(run_id: str, db: Session = Depends(get_db)):
+    run = db.query(AnalysisRun).filter(AnalysisRun.run_id == run_id).first()
+    if run is None:
+        raise HTTPException(status_code=404, detail=f"Batch run '{run_id}' not found.")
+
+    consumers = (
+        db.query(ConsumerRisk)
+        .filter(ConsumerRisk.run_id == run_id)
+        .order_by(desc(ConsumerRisk.risk_score), ConsumerRisk.meter_id)
+        .all()
+    )
+    return {
+        "batch_id": _format_batch_id(run),
+        "run_id": run.run_id,
+        "filename": run.filename,
+        "detected_mode": run.detected_mode,
+        "meter_count": run.meter_count,
+        "high_risk_count": run.high_risk_count,
+        "medium_risk_count": run.medium_risk_count,
+        "low_risk_count": run.low_risk_count,
+        "total_rows": run.total_rows,
+        "dropped_rows": run.dropped_rows,
+        "created_at": run.created_at.isoformat() if run.created_at else None,
+        "consumers": [_serialize_consumer(c) for c in consumers],
+    }
+
+
+@app.get("/tickets")
+def list_tickets(db: Session = Depends(get_db)):
+    """Return high-risk meters merged with ticket/feedback state, sorted by risk_score DESC."""
+    ticket_rows = {
+        t.meter_id: t for t in db.query(MeterTicketFeedback).all()
+    }
+    high_risk_consumers = (
+        db.query(ConsumerRisk)
+        .filter(ConsumerRisk.risk_score >= 70.0)
+        .order_by(desc(ConsumerRisk.risk_score), ConsumerRisk.meter_id)
+        .all()
+    )
+
+    seen_ids = set()
+    items: list[dict[str, Any]] = []
+    for c in high_risk_consumers:
+        seen_ids.add(c.meter_id)
+        t = ticket_rows.get(c.meter_id)
+        items.append(
+            {
+                "meter_id": c.meter_id,
+                "run_id": c.run_id,
+                "detected_mode": c.detected_mode,
+                "risk_score": round(float(c.risk_score), 2),
+                "risk_level": c.risk_level,
+                "reason_tags": c.reason_tags,
+                "ticket_id": t.ticket_id if t else None,
+                "inspection_status": t.inspection_status if t else "Pending",
+                "feedback_label": t.feedback_label if t else None,
+                "notes": t.notes if t else "",
+                "updated_at": t.updated_at.isoformat() if (t and t.updated_at) else None,
+            }
+        )
+
+    # Also include any meter that already has a ticket/feedback row even if later re-scored lower
+    for mid, t in ticket_rows.items():
+        if mid in seen_ids:
+            continue
+        items.append(
+            {
+                "meter_id": t.meter_id,
+                "run_id": t.run_id,
+                "detected_mode": None,
+                "risk_score": round(float(t.risk_score), 2),
+                "risk_level": "High" if t.risk_score > 70 else ("Medium" if t.risk_score >= 40 else "Low"),
+                "reason_tags": "",
+                "ticket_id": t.ticket_id,
+                "inspection_status": t.inspection_status,
+                "feedback_label": t.feedback_label,
+                "notes": t.notes,
+                "updated_at": t.updated_at.isoformat() if t.updated_at else None,
+            }
+        )
+
+    items.sort(key=lambda x: (-x["risk_score"], x["meter_id"]))
+
+    unresolved_tickets = sum(
+        1
+        for x in items
+        if x["ticket_id"] and x["inspection_status"] != "Completed"
+    )
+    theft_confirmed = sum(1 for x in items if x["feedback_label"] == "Booked as Theft")
+    false_positives = sum(1 for x in items if x["feedback_label"] == "False Positive")
+
+    return {
+        "count": len(items),
+        "summary": {
+            "unresolved_tickets": unresolved_tickets,
+            "theft_confirmed": theft_confirmed,
+            "false_positives": false_positives,
+        },
+        "tickets": items,
+    }
+
+
+@app.post("/tickets/update")
+def update_ticket(payload: TicketUpdateRequest, db: Session = Depends(get_db)):
+    """Raise a ticket, update inspection status, or log field feedback for a meter."""
+    if payload.inspection_status is not None and payload.inspection_status not in VALID_INSPECTION_STATUSES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid inspection_status. Allowed: {sorted(VALID_INSPECTION_STATUSES)}",
+        )
+    if payload.feedback_label is not None and payload.feedback_label not in VALID_FEEDBACK_LABELS:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid feedback_label. Allowed: 'Booked as Theft', 'False Positive', or empty.",
+        )
+
+    consumer = db.query(ConsumerRisk).filter(ConsumerRisk.meter_id == payload.meter_id).first()
+    ticket = db.query(MeterTicketFeedback).filter(MeterTicketFeedback.meter_id == payload.meter_id).first()
+
+    if consumer is None and ticket is None:
+        raise HTTPException(status_code=404, detail=f"Meter '{payload.meter_id}' not found.")
+
+    now = datetime.now(timezone.utc)
+    if ticket is None:
+        ticket = MeterTicketFeedback(
+            meter_id=payload.meter_id,
+            run_id=consumer.run_id if consumer else "",
+            risk_score=float(consumer.risk_score) if consumer else 0.0,
+            inspection_status="Pending",
+            notes="",
+            updated_at=now,
+        )
+        db.add(ticket)
+    elif consumer is not None:
+        ticket.run_id = consumer.run_id
+        ticket.risk_score = float(consumer.risk_score)
+
+    if payload.raise_ticket and not ticket.ticket_id:
+        ticket.ticket_id = _next_ticket_id(db)
+
+    if payload.inspection_status is not None:
+        ticket.inspection_status = payload.inspection_status
+
+    if payload.feedback_label is not None:
+        ticket.feedback_label = payload.feedback_label or None
+
+    if payload.notes is not None:
+        ticket.notes = payload.notes[:2000]
+
+    ticket.updated_at = now
+    try:
+        db.commit()
+        db.refresh(ticket)
+    except Exception as exc:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=f"Failed to update ticket: {exc}") from exc
+
+    return {
+        "meter_id": ticket.meter_id,
+        "run_id": ticket.run_id,
+        "risk_score": round(float(ticket.risk_score), 2),
+        "ticket_id": ticket.ticket_id,
+        "inspection_status": ticket.inspection_status,
+        "feedback_label": ticket.feedback_label,
+        "notes": ticket.notes,
+        "updated_at": ticket.updated_at.isoformat() if ticket.updated_at else None,
     }
 
 

@@ -264,3 +264,117 @@ class TestSupervisedModelAndSamples:
         assert all(v == "supervised_v1" for v in scored["model_version"].to_list())
         assert all(s >= 40.0 for s in scored["risk_score"].to_list())
         assert all(lvl in {"Medium", "High"} for lvl in scored["risk_level"].to_list())
+
+
+class TestTicketsAndBatchEndpoints:
+    def test_tickets_lifecycle_and_batch_report(self, tmp_path):
+        from fastapi.testclient import TestClient
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import sessionmaker
+
+        from backend.db import AnalysisRun, Base, ConsumerRisk, get_db
+        from backend.main import app
+
+        db_file = tmp_path / "test_tickets.db"
+        test_engine = create_engine(
+            f"sqlite:///{db_file.as_posix()}",
+            connect_args={"check_same_thread": False},
+        )
+        TestingSession = sessionmaker(autocommit=False, autoflush=False, bind=test_engine)
+        Base.metadata.create_all(bind=test_engine)
+
+        # Seed a batch run and a high-risk consumer
+        seed = TestingSession()
+        seed.add(
+            AnalysisRun(
+                run_id="run_test_001",
+                filename="suspect.xlsx",
+                detected_mode="daily_energy",
+                meter_count=1,
+                high_risk_count=1,
+                medium_risk_count=0,
+                low_risk_count=0,
+                total_rows=30,
+                dropped_rows=0,
+                storage_path="",
+            )
+        )
+        seed.add(
+            ConsumerRisk(
+                meter_id="MTR-HIGH-01",
+                detected_mode="daily_energy",
+                risk_score=95.5,
+                risk_level="High",
+                rule_score=75.0,
+                ml_score=95.5,
+                reason_tags="Prolonged zero-consumption streak (15 consecutive days)",
+                metrics_json={},
+                run_id="run_test_001",
+                storage_path="",
+            )
+        )
+        seed.commit()
+        seed.close()
+
+        def _override_get_db():
+            db = TestingSession()
+            try:
+                yield db
+            finally:
+                db.close()
+
+        app.dependency_overrides[get_db] = _override_get_db
+        try:
+            client = TestClient(app)
+
+            # Batch report endpoint includes human-readable Batch ID
+            rep = client.get("/runs/run_test_001")
+            assert rep.status_code == 200
+            rep_json = rep.json()
+            assert rep_json["batch_id"].startswith("BATCH-")
+            assert rep_json["consumers"][0]["meter_id"] == "MTR-HIGH-01"
+
+            # Initially no ticket raised yet
+            t0 = client.get("/tickets")
+            assert t0.status_code == 200
+            t0_json = t0.json()
+            assert t0_json["count"] == 1
+            assert t0_json["tickets"][0]["ticket_id"] is None
+            assert t0_json["summary"]["unresolved_tickets"] == 0
+
+            # Raise ticket
+            u1 = client.post("/tickets/update", json={"meter_id": "MTR-HIGH-01", "raise_ticket": True})
+            assert u1.status_code == 200
+            assert u1.json()["ticket_id"] == "TK-1001"
+
+            # Update status and feedback
+            u2 = client.post(
+                "/tickets/update",
+                json={
+                    "meter_id": "MTR-HIGH-01",
+                    "inspection_status": "Dispatched",
+                    "feedback_label": "Booked as Theft",
+                    "notes": "Verified bypass on site",
+                },
+            )
+            assert u2.status_code == 200
+            assert u2.json()["inspection_status"] == "Dispatched"
+            assert u2.json()["feedback_label"] == "Booked as Theft"
+
+            # Summary reflects unresolved ticket & theft confirmed
+            t1 = client.get("/tickets")
+            assert t1.status_code == 200
+            summary = t1.json()["summary"]
+            assert summary["unresolved_tickets"] == 1
+            assert summary["theft_confirmed"] == 1
+            assert summary["false_positives"] == 0
+
+            # Validation rejects invalid feedback label
+            bad = client.post(
+                "/tickets/update",
+                json={"meter_id": "MTR-HIGH-01", "feedback_label": "Invalid"},
+            )
+            assert bad.status_code == 400
+        finally:
+            app.dependency_overrides.clear()
+            test_engine.dispose()
