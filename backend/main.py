@@ -59,7 +59,10 @@ def require_api_key(x_api_key: str | None = Header(default=None, alias="X-API-Ke
     expected = _configured_api_key()
     if not expected:
         return
-    if not x_api_key or not hmac.compare_digest(x_api_key.strip(), expected):
+    provided = (x_api_key or "").strip()
+    if not provided:
+        raise HTTPException(status_code=401, detail="Invalid or missing X-API-Key header.")
+    if not hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8")):
         raise HTTPException(status_code=401, detail="Invalid or missing X-API-Key header.")
 
 

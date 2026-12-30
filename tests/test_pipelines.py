@@ -1222,6 +1222,12 @@ class TestProductionDurability:
             assert rb2.status_code == 200
             assert get_interval_model_info()["model_version"] == ver
 
+            # Retrain after rollback to base v1 produces v1.2 (no UniqueConstraint collision)
+            client.post("/model/rollback", json={"model_mode": "interval_3phase", "version": "base_interval_v1"})
+            ret2 = client.post("/model/retrain")
+            assert ret2.status_code == 200
+            assert ret2.json()["model_version"] == "interval_changeover_v1.2"
+
             # Unknown version returns 404
             rb404 = client.post(
                 "/model/rollback",
@@ -1286,6 +1292,12 @@ class TestProductionDurability:
             # Valid key passes auth (reaches route logic -> 400/404 instead of 401)
             ok_resp = client.post("/model/retrain", headers={"X-API-Key": "super-secret-key"})
             assert ok_resp.status_code == 400
+            # Direct UTF-8 non-ASCII comparison returns 401, never 500
+            from backend.main import require_api_key
+            from fastapi import HTTPException
+            with pytest.raises(HTTPException) as exc_info:
+                require_api_key(x_api_key="clé-invalide")
+            assert exc_info.value.status_code == 401
             ok_del = client.delete("/ingestion/profiles/999", headers={"X-API-Key": "super-secret-key"})
             assert ok_del.status_code == 404
         finally:

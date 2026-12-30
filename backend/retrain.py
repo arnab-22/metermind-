@@ -6,7 +6,9 @@ import hashlib
 import json
 import logging
 import math
+import os
 import re
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -413,8 +415,15 @@ def _save_and_persist_artifact(
     )
     try:
         db.commit()
-    except Exception:
+    except Exception as exc:
         db.rollback()
+        if storage_backend != "local_disk":
+            logger.warning(
+                "DB commit failed after uploading '%s' to %s (%s); remote object may be orphaned.",
+                storage_key,
+                storage_backend,
+                exc,
+            )
         raise
 
     return artifact_path, trained_at_iso, storage_backend, checksum
@@ -424,7 +433,7 @@ def _ensure_local_verified_artifact(
     art: ModelArtifact,
     models_dir: Path | None = None,
 ) -> Path:
-    """Return local path to a verified ModelArtifact, downloading if missing."""
+    """Return local path to a verified ModelArtifact, downloading atomically if missing."""
     target_dir = Path(models_dir) if models_dir is not None else MODELS_DIR
     target_dir.mkdir(parents=True, exist_ok=True)
 
@@ -432,6 +441,12 @@ def _ensure_local_verified_artifact(
         local_path = Path(art.storage_key)
     else:
         local_path = target_dir / f"{art.model_mode}_{art.version}.joblib"
+
+    # Never allow remote downloads to overwrite bundled base v1 artifact
+    if art.storage_backend != "local_disk" and local_path.resolve() == MODEL_ARTIFACT_PATH.resolve():
+        raise RuntimeError(
+            f"Refusing to overwrite bundled base artifact '{MODEL_ARTIFACT_PATH}'."
+        )
 
     if local_path.exists():
         data = local_path.read_bytes()
@@ -451,7 +466,16 @@ def _ensure_local_verified_artifact(
             f"expected {art.sha256}, got {actual_sha}"
         )
 
-    local_path.write_bytes(data)
+    fd, tmp_name = tempfile.mkstemp(dir=str(local_path.parent), suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as tmp_file:
+            tmp_file.write(data)
+        os.replace(tmp_name, local_path)
+    except Exception:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+        raise
+
     return local_path
 
 
@@ -613,8 +637,15 @@ def rollback_model(
     art.is_active = True
     try:
         db.commit()
-    except Exception:
+    except Exception as exc:
         db.rollback()
+        if storage_backend != "local_disk":
+            logger.warning(
+                "DB commit failed after uploading '%s' to %s (%s); remote object may be orphaned.",
+                storage_key,
+                storage_backend,
+                exc,
+            )
         raise
 
     if model_mode == "daily_energy":

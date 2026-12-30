@@ -77,14 +77,22 @@ def read_meter_timeseries(storage_path: str, meter_id: str) -> pl.DataFrame:
 
 def _s3_client():
     import boto3
+    from botocore.config import Config
 
     opts = _r2_storage_options()
+    cfg = Config(
+        connect_timeout=5,
+        read_timeout=15,
+        retries={"max_attempts": 2},
+        signature_version="s3v4",
+    )
     return boto3.client(
         "s3",
         endpoint_url=opts["aws_endpoint_url"],
         aws_access_key_id=opts["aws_access_key_id"],
         aws_secret_access_key=opts["aws_secret_access_key"],
         region_name=opts["aws_region"],
+        config=cfg,
     )
 
 
