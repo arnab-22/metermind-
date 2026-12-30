@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import hashlib
 import io
+import math
 import re
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Literal, Union
 
@@ -543,31 +545,63 @@ def _apply_unit_scaling(
         conversions.append(f"{raw_name} ({canon}): kV -> V (*1000)")
     elif canon == "pf":
         abs_max = float(non_null.abs().max() or 0.0)
-        if unit == "%" or (1.5 < abs_max <= 105.0):
+        unique_abs = set(round(float(v), 6) for v in non_null.abs().unique().to_list())
+        is_ambiguous_binary = unique_abs.issubset({0.0, 1.0})
+        if (unit == "%" and not is_ambiguous_binary) or (1.5 < abs_max <= 105.0):
             df = df.with_columns((pl.col(canon) / 100.0).alias(canon))
             conversions.append(f"{raw_name} (pf): percentage -> ratio (/100)")
 
     return df
 
 
+def _clean_sample_rows(df: pl.DataFrame, limit: int = 5) -> list[dict[str, Any]]:
+    """Convert sample rows to strictly JSON-safe primitives (ISO dates, no NaN/Inf)."""
+    cleaned: list[dict[str, Any]] = []
+    for row in df.head(limit).to_dicts():
+        out_row: dict[str, Any] = {}
+        for k, v in row.items():
+            if isinstance(v, (datetime, date)):
+                out_row[k] = v.isoformat()
+            elif isinstance(v, float) and (math.isnan(v) or math.isinf(v)):
+                out_row[k] = None
+            else:
+                out_row[k] = v
+        cleaned.append(out_row)
+    return cleaned
+
+
 def _convert_cumulative_energy(
     df: pl.DataFrame,
     energy_col: str,
     conversions: list[str],
+    warnings: list[str],
 ) -> tuple[pl.DataFrame, int]:
-    """Detect cumulative register readings (>98% non-decreasing + large start offset) and diff."""
+    """Detect cumulative register readings and convert via per-meter diff().
+
+    Hardened against:
+      - Tiny files (< 3 rows per meter)
+      - Mostly-zero changeover-theft block files (0 -> 0 -> 0 -> spike)
+      - Multi-interval gaps (flagged in warnings and nulled to prevent bogus spikes)
+    """
     col = df.get_column(energy_col)
     if col.drop_nulls().len() < 4:
         return df, 0
 
+    # Require at least 3 rows in the largest meter series
+    max_meter_rows = int(df.group_by("meter_id").agg(pl.len().alias("_n")).get_column("_n").max() or 0)
+    if max_meter_rows < 3:
+        return df, 0
+
     diffs_df = df.with_columns(
-        (pl.col(energy_col) - pl.col(energy_col).shift(1).over("meter_id")).alias("_diff")
+        (pl.col(energy_col) - pl.col(energy_col).shift(1).over("meter_id")).alias("_diff"),
+        (pl.col("timestamp").diff().over("meter_id").dt.total_seconds() / 60.0).alias("_gap_min"),
     )
     valid_diffs = diffs_df.get_column("_diff").drop_nulls()
     if valid_diffs.len() < 3:
         return df, 0
 
     non_decreasing_ratio = float((valid_diffs >= 0.0).mean() or 0.0)
+    strictly_increasing_ratio = float((valid_diffs > 0.0).mean() or 0.0)
     first_vals = (
         df.group_by("meter_id")
         .agg(pl.col(energy_col).drop_nulls().first().alias("_first"))
@@ -575,24 +609,52 @@ def _convert_cumulative_energy(
         .drop_nulls()
     )
     max_start = float(first_vals.max() or 0.0) if first_vals.len() > 0 else 0.0
-    med_diff = float(valid_diffs.filter(valid_diffs >= 0.0).median() or 0.0)
+    pos_diffs = valid_diffs.filter(valid_diffs > 0.0)
+    med_diff = float(pos_diffs.median() or 0.0) if pos_diffs.len() > 0 else 0.0
 
-    is_cumulative = (non_decreasing_ratio >= 0.98 or (non_decreasing_ratio >= 0.85 and max_start >= 100.0)) and (
-        max_start >= max(50.0, med_diff * 5.0)
+    # Require meaningful fraction of strictly increasing consecutive pairs AND large start offset
+    is_cumulative = (
+        strictly_increasing_ratio >= 0.30
+        and (non_decreasing_ratio >= 0.98 or (non_decreasing_ratio >= 0.85 and max_start >= 100.0))
+        and max_start >= max(50.0, med_diff * 5.0)
     )
     if not is_cumulative:
         return df, 0
 
     rollovers = int((valid_diffs < 0.0).sum())
+
+    # Detect multi-interval gap-spanning diffs so they don't create bogus spikes
+    pos_gaps = diffs_df.get_column("_gap_min").drop_nulls().filter(
+        diffs_df.get_column("_gap_min").drop_nulls() > 0.0
+    )
+    med_gap = float(pos_gaps.median() or 0.0) if pos_gaps.len() > 0 else 0.0
+    gap_threshold = med_gap * 1.5 if med_gap > 0.0 else float("inf")
+
+    is_gap_span = (
+        pl.col("_gap_min").is_not_null() & (pl.col("_gap_min") > gap_threshold)
+        if math.isfinite(gap_threshold)
+        else pl.lit(False)
+    )
+    gap_count = int(diffs_df.select(is_gap_span.alias("_g")).get_column("_g").sum() or 0)
+    if gap_count > 0:
+        warnings.append(
+            f"Cumulative '{energy_col}': nulled {gap_count} diff(s) spanning multi-interval gaps (> {gap_threshold:.0f} min)."
+        )
+
     df = diffs_df.with_columns(
-        pl.when(pl.col("_diff").is_not_null() & (pl.col("_diff") < 0.0))
+        pl.when(
+            (pl.col("_diff").is_not_null() & (pl.col("_diff") < 0.0))
+            | is_gap_span
+        )
         .then(None)
         .otherwise(pl.col("_diff"))
         .alias(energy_col)
-    ).drop("_diff")
+    ).drop(["_diff", "_gap_min"])
+
     conversions.append(
         f"{energy_col}: cumulative register detected (non-decreasing={non_decreasing_ratio:.2%}, "
-        f"start_offset={max_start:.1f}) -> converted via per-meter diff()"
+        f"strictly-increasing={strictly_increasing_ratio:.2%}, start_offset={max_start:.1f}) "
+        "-> converted via per-meter diff()"
     )
     return df, rollovers
 
@@ -673,7 +735,7 @@ def run_smart_ingestion(
         raw_df, mapping, match_types, used_profile=used_profile
     )
 
-    sample_rows = raw_df.head(5).to_dicts()
+    sample_rows = _clean_sample_rows(raw_df, limit=5)
     base_report: dict[str, Any] = {
         "relevance_score": rel_score,
         "decision": decision,
@@ -769,10 +831,10 @@ def run_smart_ingestion(
             "meta": {},
         }
 
-    # Sort & deduplicate exact (meter_id, timestamp) collisions
+    # Sort deterministically & deduplicate exact (meter_id, timestamp) collisions (keep latest reading)
     out = out.sort(["meter_id", "timestamp"])
     before_dedup = out.height
-    out = out.unique(subset=["meter_id", "timestamp"], keep="first", maintain_order=True)
+    out = out.unique(subset=["meter_id", "timestamp"], keep="last", maintain_order=True)
     duplicates_removed = before_dedup - out.height
 
     # Derived 3-phase averages (keeping missing sensors null!)
@@ -798,13 +860,14 @@ def run_smart_ingestion(
             pl.col("voltage_avg").fill_null(pl.mean_horizontal(["v_r", "v_y", "v_b"])).alias("voltage_avg")
         )
 
-    # Cumulative register detection -> .diff() per meter + rollover handling
+    # Cumulative register detection -> .diff() per meter + rollover & gap handling
+    cumulative_warnings: list[str] = []
     rollovers_flagged = 0
     if not out.get_column("energy_kwh").is_null().all():
-        out, r_kwh = _convert_cumulative_energy(out, "energy_kwh", conversions)
+        out, r_kwh = _convert_cumulative_energy(out, "energy_kwh", conversions, cumulative_warnings)
         rollovers_flagged += r_kwh
     if not out.get_column("energy_kvah").is_null().all():
-        out, r_kvah = _convert_cumulative_energy(out, "energy_kvah", conversions)
+        out, r_kvah = _convert_cumulative_energy(out, "energy_kvah", conversions, cumulative_warnings)
         rollovers_flagged += r_kvah
 
     # Compute dynamic median interval_minutes
@@ -832,11 +895,13 @@ def run_smart_ingestion(
     ]
 
     # --- Stage 3: Pandera Lazy Validation ---
-    validation_warnings = _validate_canonical_schema(out)
+    validation_warnings = cumulative_warnings + _validate_canonical_schema(out)
 
-    # --- Stage 4: Capability Routing ---
-    if (interval_minutes is not None and interval_minutes < 1440.0) and (has_voltage or has_current):
+    # --- Stage 4: Jitter-tolerant Capability Routing ---
+    if (interval_minutes is not None and 0.0 < interval_minutes < 720.0) and (has_voltage or has_current):
         detected_mode: ModeType = "interval_3phase"
+    elif (interval_minutes is not None and interval_minutes >= 1200.0) and has_energy:
+        detected_mode = "daily_energy"
     elif has_energy:
         detected_mode = "daily_energy"
     elif has_voltage or has_current:

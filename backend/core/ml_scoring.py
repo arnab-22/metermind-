@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import threading
 from pathlib import Path
 
@@ -191,16 +192,26 @@ def _predict_supervised_proba(daily_features_df: pl.DataFrame) -> np.ndarray:
     return np.clip(probs, 0.0, 100.0)
 
 
+def _safe_num(val: object, default: float = 0.0) -> float:
+    if val is None:
+        return default
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return default
+    return num if math.isfinite(num) else default
+
+
 def _interval_rule_score_and_tags(row: dict) -> tuple[float, list[str]]:
     tags: list[str] = []
     score = 0.0
 
-    zero_ratio = float(row.get("zero_load_ratio") or 0.0)
-    flatline_hrs = float(row.get("recurring_flatline_hours") or 0.0)
-    max_step = float(row.get("max_step_spike") or 0.0)
-    neu_imb = float(row.get("mean_neutral_imbalance") or 0.0)
-    phase_spread = float(row.get("max_phase_spread") or 0.0)
-    step_count = int(row.get("step_spike_count") or 0)
+    zero_ratio = _safe_num(row.get("zero_load_ratio"))
+    flatline_hrs = _safe_num(row.get("recurring_flatline_hours"))
+    max_step = _safe_num(row.get("max_step_spike"))
+    neu_imb = _safe_num(row.get("mean_neutral_imbalance"))
+    phase_spread = _safe_num(row.get("max_phase_spread"))
+    step_count = int(_safe_num(row.get("step_spike_count")))
 
     if zero_ratio >= 0.05:
         score += min(45.0, zero_ratio * 90.0)

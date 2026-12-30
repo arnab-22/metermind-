@@ -141,7 +141,35 @@ async def analyze_file(
     saved_map: dict[str, str] | None = None
     try:
         preview_df = load_dataframe(raw_bytes, filename=filename)
+        file_headers = set(preview_df.columns)
         header_sig = compute_header_signature(list(preview_df.columns))
+
+        # Validate explicit user-submitted column_mapping before running ingestion or saving
+        if override_map is not None:
+            missing_req = [req for req in ("meter_id", "timestamp") if req not in override_map]
+            if missing_req:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"column_mapping is missing required field(s): {', '.join(missing_req)}.",
+                )
+            unknown_raw = [raw for raw in override_map.values() if raw not in file_headers]
+            if unknown_raw:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"column_mapping references column(s) not found in file: {', '.join(unknown_raw)}.",
+                )
+            seen_targets: set[str] = set()
+            dup_targets: list[str] = []
+            for raw in override_map.values():
+                if raw in seen_targets:
+                    dup_targets.append(raw)
+                seen_targets.add(raw)
+            if dup_targets:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"column_mapping maps raw column(s) to multiple canonical fields: {', '.join(dup_targets)}.",
+                )
+
         if override_map is None:
             prof = (
                 db.query(MappingProfile)

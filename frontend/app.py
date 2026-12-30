@@ -818,7 +818,8 @@ if active_page == "Dashboard":
             )
             st.caption(
                 f"File **{pending['filename']}** has ambiguous column headers. "
-                "Please confirm the mapping below before writing to the database or storage."
+                "Please confirm the mapping below before writing to the database or storage. "
+                "Note: adding or removing extra metadata columns generates a new header signature that only needs confirming once."
             )
             if sample_rows:
                 st.dataframe(pd.DataFrame(sample_rows), use_container_width=True, hide_index=True)

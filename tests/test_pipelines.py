@@ -837,3 +837,159 @@ class TestSmartIngestionGatekeeper:
         finally:
             app.dependency_overrides.clear()
             test_engine.dispose()
+
+    def test_single_phase_null_columns_analyze_and_retrain(self, tmp_path, monkeypatch):
+        import backend.retrain as retrain_mod
+        from backend.core.ml_scoring import clear_interval_model
+
+        client, TestingSession, app, test_engine = self._make_isolated_client(tmp_path, monkeypatch)
+        monkeypatch.setattr(retrain_mod, "MODELS_DIR", tmp_path / "models")
+        try:
+            csv_data = (
+                "meter_id,timestamp,Vavg,Iavg,Int-kWh-I\n"
+                "SP1,2026-12-01 00:00:00,230.0,0.0,0.0\n"
+                "SP1,2026-12-01 00:30:00,230.0,0.0,0.0\n"
+                "SP1,2026-12-01 01:00:00,231.0,4.5,0.9\n"
+                "SP1,2026-12-01 01:30:00,230.0,4.2,0.8\n"
+            ).encode("utf-8")
+            r = client.post("/analyze", files={"file": ("single_phase.csv", csv_data, "text/csv")})
+            assert r.status_code == 200
+            assert r.json()["detected_mode"] == "interval_3phase"
+            mid = r.json()["consumers"][0]["meter_id"]
+
+            fb = client.post(
+                "/tickets/update",
+                json={"meter_id": mid, "raise_ticket": True, "feedback_label": "Booked as Theft"},
+            )
+            assert fb.status_code == 200
+
+            ret = client.post("/model/retrain")
+            assert ret.status_code == 200
+            assert "interval_3phase" in ret.json()["retrained_modes"]
+        finally:
+            app.dependency_overrides.clear()
+            clear_interval_model()
+            test_engine.dispose()
+
+    def test_daily_jitter_1435min_and_single_row_no_crash(self):
+        from backend.core.ingestion import run_smart_ingestion
+
+        # 1435-min (~23h55m) jittered daily export with voltage present MUST stay daily_energy
+        base = datetime(2026, 12, 1, 0, 0, 0)
+        lines = ["meter_id,timestamp,daily_kwh,Vavg"]
+        for i in range(5):
+            ts = (base + timedelta(minutes=1435 * i)).strftime("%Y-%m-%d %H:%M:%S")
+            lines.append(f"MJ1,{ts},12.5,230.0")
+        res = run_smart_ingestion("\n".join(lines).encode("utf-8"), filename="jitter.csv")
+        assert res["status"] == "accept"
+        assert res["meta"]["interval_minutes"] == pytest.approx(1435.0)
+        assert res["mode"] == "daily_energy"
+
+        # Single-row file handles interval_minutes=None without crashing
+        one_row = b"meter_id,timestamp,daily_kwh\nMONE,2026-12-01,10.0\n"
+        res1 = run_smart_ingestion(one_row, filename="one.csv")
+        assert res1["status"] == "accept"
+        assert res1["meta"]["interval_minutes"] is None
+
+    def test_mostly_zero_block_file_not_treated_as_cumulative(self):
+        from backend.core.ingestion import run_smart_ingestion
+
+        lines = [
+            "MeterNo,End_time,Cons_CkWh",
+            "MB1,2026-12-01,0",
+            "MB1,2026-12-02,0",
+            "MB1,2026-12-03,0",
+            "MB1,2026-12-04,0",
+            "MB1,2026-12-05,0",
+            "MB1,2026-12-06,0",
+            "MB1,2026-12-07,45",
+        ]
+        res = run_smart_ingestion("\n".join(lines).encode("utf-8"), filename="theft_block.csv")
+        assert res["status"] == "accept"
+        assert not any("cumulative" in c.lower() for c in res["ingestion_report"]["conversions_applied"])
+        assert 45.0 in res["df"]["energy_kwh"].to_list()
+
+    def test_cumulative_multi_day_gap_flagged_and_nulled(self):
+        from backend.core.ingestion import run_smart_ingestion
+
+        lines = [
+            "MeterNo,End_time,Cons_CkWh",
+            "MG1,2026-12-01,5000",
+            "MG1,2026-12-02,5010",
+            "MG1,2026-12-03,5020",
+            "MG1,2026-12-04,5030",
+            "MG1,2026-12-09,5080",  # 5-day gap!
+            "MG1,2026-12-10,5090",
+        ]
+        res = run_smart_ingestion("\n".join(lines).encode("utf-8"), filename="cum_gap.csv")
+        assert res["status"] == "accept"
+        assert any("multi-interval gaps" in w for w in res["ingestion_report"]["validation_warnings"])
+        # The 50 kWh gap-spanning diff was nulled (not turned into a bogus spike)
+        vals = [v for v in res["df"]["energy_kwh"].to_list() if v is not None]
+        assert max(vals) == pytest.approx(10.0)
+
+    def test_invalid_column_mapping_returns_400(self, tmp_path, monkeypatch):
+        import json
+
+        client, TestingSession, app, test_engine = self._make_isolated_client(tmp_path, monkeypatch)
+        try:
+            csv_data = b"a,b,c\nM1,2026-12-01,10.0\nM1,2026-12-02,12.0\n"
+
+            # Missing meter_id / timestamp
+            r1 = client.post(
+                "/analyze",
+                files={"file": ("t.csv", csv_data, "text/csv")},
+                data={"column_mapping": json.dumps({"energy_kwh": "c"})},
+            )
+            assert r1.status_code == 400
+            assert "missing required" in r1.json()["detail"].lower()
+
+            # Duplicate raw column target
+            r2 = client.post(
+                "/analyze",
+                files={"file": ("t.csv", csv_data, "text/csv")},
+                data={"column_mapping": json.dumps({"meter_id": "a", "timestamp": "b", "energy_kwh": "a"})},
+            )
+            assert r2.status_code == 400
+            assert "multiple canonical" in r2.json()["detail"].lower()
+
+            # Unknown raw column
+            r3 = client.post(
+                "/analyze",
+                files={"file": ("t.csv", csv_data, "text/csv")},
+                data={"column_mapping": json.dumps({"meter_id": "nope", "timestamp": "b", "energy_kwh": "c"})},
+            )
+            assert r3.status_code == 400
+            assert "not found in file" in r3.json()["detail"].lower()
+        finally:
+            app.dependency_overrides.clear()
+            test_engine.dispose()
+
+    def test_delete_unknown_profile_returns_404(self, tmp_path, monkeypatch):
+        client, TestingSession, app, test_engine = self._make_isolated_client(tmp_path, monkeypatch)
+        try:
+            r = client.delete("/ingestion/profiles/99999")
+            assert r.status_code == 404
+        finally:
+            app.dependency_overrides.clear()
+            test_engine.dispose()
+
+    def test_clean_sample_rows_json_safe(self):
+        import json
+        from backend.core.ingestion import _clean_sample_rows
+
+        df = pl.DataFrame(
+            {
+                "ts": [datetime(2026, 12, 1, 10, 30, 0)],
+                "val_nan": [float("nan")],
+                "val_inf": [float("inf")],
+                "val_ok": [12.3],
+            }
+        )
+        rows = _clean_sample_rows(df, limit=5)
+        serialized = json.dumps(rows, allow_nan=False)
+        parsed = json.loads(serialized)
+        assert parsed[0]["ts"] == "2026-12-01T10:30:00"
+        assert parsed[0]["val_nan"] is None
+        assert parsed[0]["val_inf"] is None
+        assert parsed[0]["val_ok"] == pytest.approx(12.3)

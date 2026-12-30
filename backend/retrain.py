@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from datetime import datetime, timezone
 from pathlib import Path
@@ -63,6 +64,16 @@ def _load_base_seed(seed_path: Path, expected_cols: list[str]) -> tuple[np.ndarr
     return X_base, y_base
 
 
+def _safe_finite_float(val: Any) -> float:
+    if val is None:
+        return 0.0
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return 0.0
+    return num if math.isfinite(num) else 0.0
+
+
 def _collect_verified_feedback(
     db: Session,
     detected_mode: str,
@@ -112,7 +123,7 @@ def _collect_verified_feedback(
         if not all(col in feats for col in expected_cols):
             continue
 
-        vec = [float(feats.get(col) or 0.0) for col in expected_cols]
+        vec = [_safe_finite_float(feats.get(col)) for col in expected_cols]
         X_fb.append(vec)
         y_fb.append(label)
         if label == 1:
