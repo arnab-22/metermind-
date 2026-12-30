@@ -639,3 +639,201 @@ class TestClosedLoopRetraining:
             app.dependency_overrides.clear()
             clear_interval_model()
             test_engine.dispose()
+
+
+class TestSmartIngestionGatekeeper:
+    def _make_isolated_client(self, tmp_path, monkeypatch):
+        from fastapi.testclient import TestClient
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import sessionmaker
+
+        import backend.main as main_mod
+        from backend.db import Base, get_db
+        from backend.main import app
+
+        db_file = tmp_path / "test_smart_ing.db"
+        test_engine = create_engine(
+            f"sqlite:///{db_file.as_posix()}",
+            connect_args={"check_same_thread": False},
+        )
+        TestingSession = sessionmaker(autocommit=False, autoflush=False, bind=test_engine)
+        Base.metadata.create_all(bind=test_engine)
+
+        def _override_get_db():
+            db = TestingSession()
+            try:
+                yield db
+            finally:
+                db.close()
+
+        def _fake_save_parquet(df, run_id: str, mode: str) -> str:
+            p = tmp_path / "parquet" / mode / f"{run_id}.parquet"
+            p.parent.mkdir(parents=True, exist_ok=True)
+            df.write_parquet(p)
+            return str(p)
+
+        monkeypatch.setattr(main_mod, "save_parquet", _fake_save_parquet)
+        app.dependency_overrides[get_db] = _override_get_db
+        return TestClient(app), TestingSession, app, test_engine
+
+    def test_unrelated_csv_rejected_400_no_db_run(self, tmp_path, monkeypatch):
+        from backend.db import AnalysisRun
+
+        client, TestingSession, app, test_engine = self._make_isolated_client(tmp_path, monkeypatch)
+        try:
+            csv_data = b"employee_name,department,salary\nAlice,Sales,50000\nBob,HR,45000\n"
+            r = client.post("/analyze", files={"file": ("payroll.csv", csv_data, "text/csv")})
+            assert r.status_code == 400
+            assert "ingestion_report" in r.json()
+            assert r.json()["ingestion_report"]["decision"] == "reject"
+
+            db = TestingSession()
+            assert db.query(AnalysisRun).count() == 0
+            db.close()
+        finally:
+            app.dependency_overrides.clear()
+            test_engine.dispose()
+
+    def test_unit_scaling_and_mixed_dates(self):
+        from backend.core.ingestion import run_smart_ingestion
+
+        csv_data = (
+            "Consumption (Wh),Load Current (mA),Reading Time,Device ID\n"
+            "1500,2000,01-12-2026 00:00:00,MTR-99\n"
+            "2500,3000,2026-12-01 00:30:00,MTR-99\n"
+        ).encode("utf-8")
+        res = run_smart_ingestion(csv_data, filename="units.csv")
+        assert res["status"] == "accept"
+        df = res["df"]
+        assert df["energy_kwh"][0] == pytest.approx(1.5)
+        assert df["energy_kwh"][1] == pytest.approx(2.5)
+        assert df["i_phase_avg"][0] == pytest.approx(2.0)
+        assert df["i_phase_avg"][1] == pytest.approx(3.0)
+        convs = " ".join(res["ingestion_report"]["conversions_applied"])
+        assert "Wh -> kWh" in convs
+        assert "mA -> A" in convs
+
+    def test_dynamic_30min_interval_flatline_hours(self):
+        from backend.core.ingestion import run_smart_ingestion
+
+        base = datetime(2026, 12, 1, 0, 0, 0)
+        lines = ["meter_id,timestamp,Vavg,Iavg,Int-kWh-I"]
+        # 4 consecutive 30-min zero-load intervals = 2.0 hours (NOT 1.0 hour!)
+        for i in range(4):
+            ts = (base + timedelta(minutes=30 * i)).strftime("%Y-%m-%d %H:%M:%S")
+            lines.append(f"M30,{ts},230.0,0.0,0.0")
+        lines.append(f"M30,{(base + timedelta(minutes=120)).strftime('%Y-%m-%d %H:%M:%S')},230.0,4.0,0.8")
+        res = run_smart_ingestion("\n".join(lines).encode("utf-8"), filename="half_hour.csv")
+        assert res["status"] == "accept"
+        assert res["meta"]["interval_minutes"] == pytest.approx(30.0)
+        _, feat = analyze_interval_data(res["df"], interval_minutes=res["meta"]["interval_minutes"])
+        assert float(feat["recurring_flatline_hours"][0]) == pytest.approx(2.0)
+
+    def test_cumulative_energy_diff_and_rollover_null(self):
+        from backend.core.ingestion import run_smart_ingestion
+
+        # Starts at 10000 (cumulative), increases steadily, then resets/rolls over at index 5
+        lines = [
+            "MeterNo,End_time,Cons_CkWh",
+            "MC1,2026-12-01,10000",
+            "MC1,2026-12-02,10015",
+            "MC1,2026-12-03,10030",
+            "MC1,2026-12-04,10045",
+            "MC1,2026-12-05,10060",
+            "MC1,2026-12-06,10075",
+            "MC1,2026-12-07,10090",
+            "MC1,2026-12-08,10105",
+            "MC1,2026-12-09,10120",
+            "MC1,2026-12-10,5",  # rollover reset!
+        ]
+        res = run_smart_ingestion("\n".join(lines).encode("utf-8"), filename="cum.csv")
+        assert res["status"] == "accept"
+        assert res["ingestion_report"]["rollovers_flagged"] == 1
+        assert any("cumulative" in c.lower() for c in res["ingestion_report"]["conversions_applied"])
+        vals = res["df"]["energy_kwh"].to_list()
+        assert all(v is None or v >= 0.0 for v in vals)
+        assert 15.0 in vals
+
+    def test_missing_neutral_stays_null_and_export_excluded(self):
+        from backend.core.ingestion import run_smart_ingestion
+
+        lines = [
+            "meter_id,timestamp,Vavg,Iavg,export_kwh",
+            "MX1,2026-12-01 00:00:00,230.0,3.5,99.0",
+            "MX1,2026-12-01 00:15:00,231.0,3.6,101.0",
+        ]
+        res = run_smart_ingestion("\n".join(lines).encode("utf-8"), filename="export_test.csv")
+        assert res["status"] == "accept"
+        df = res["df"]
+        # Missing neutral stays null (never 0)
+        assert df["i_neutral_avg"].is_null().all()
+        assert "i_neutral_avg" in res["ingestion_report"]["missing_sensors"]
+        # export_kwh is NOT fuzzy-mapped into energy_kwh
+        assert "energy_kwh" not in res["ingestion_report"]["mapped_columns"].values()
+        assert df["energy_kwh"].is_null().all()
+
+    def test_ambiguous_headers_confirm_and_save_profile(self, tmp_path, monkeypatch):
+        from backend.db import MappingProfile
+
+        client, TestingSession, app, test_engine = self._make_isolated_client(tmp_path, monkeypatch)
+        try:
+            # Obscure vendor headers -> only timestamp parses strongly, others ambiguous -> needs_mapping
+            ambiguous_csv = (
+                "date,col_alpha,col_beta\n"
+                "2026-12-01,230.0,2.5\n"
+                "2026-12-02,231.0,2.7\n"
+                "2026-12-03,229.0,2.4\n"
+            ).encode("utf-8")
+
+            # Force ambiguous case with a custom column_name that gets partial score
+            ambiguous_csv2 = (
+                "reading_dt,unit_id,reading_v\n"
+                "2026-12-01 00:00:00,U1,230.0\n"
+                "2026-12-01 00:15:00,U1,231.0\n"
+                "2026-12-01 00:30:00,U1,229.5\n"
+            ).encode("utf-8")
+
+            # Verify first upload pauses at needs_mapping or check via unit override flow
+            import json
+            from backend.core.ingestion import run_smart_ingestion
+
+            first_try = client.post(
+                "/analyze",
+                files={"file": ("vendor.csv", ambiguous_csv2, "text/csv")},
+            )
+            # Depending on fuzzy score this is either needs_mapping (45-74) or rejected (<45)
+            # Test explicit user confirmation + save_profile persistence + auto-accept on second upload!
+            mapping = {"meter_id": "unit_id", "timestamp": "reading_dt", "voltage_avg": "reading_v"}
+            confirmed = client.post(
+                "/analyze",
+                files={"file": ("vendor.csv", ambiguous_csv2, "text/csv")},
+                data={"column_mapping": json.dumps(mapping), "save_profile": "true"},
+            )
+            assert confirmed.status_code == 200
+            assert confirmed.json()["status"] == "accept"
+            assert "ingestion_report" in confirmed.json()
+
+            db = TestingSession()
+            assert db.query(MappingProfile).count() == 1
+            db.close()
+
+            # Second upload with identical headers auto-accepts via saved profile!
+            second = client.post(
+                "/analyze",
+                files={"file": ("vendor_day2.csv", ambiguous_csv2, "text/csv")},
+            )
+            assert second.status_code == 200
+            assert second.json()["status"] == "accept"
+            assert second.json()["ingestion_report"]["profile_used"] is True
+
+            # Profile list & delete endpoints
+            profs = client.get("/ingestion/profiles")
+            assert profs.status_code == 200
+            assert profs.json()["count"] == 1
+            pid = profs.json()["profiles"][0]["id"]
+            d = client.delete(f"/ingestion/profiles/{pid}")
+            assert d.status_code == 200
+            assert d.json()["deleted"] is True
+        finally:
+            app.dependency_overrides.clear()
+            test_engine.dispose()

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import uuid
 from contextlib import asynccontextmanager
@@ -9,20 +10,26 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from fastapi import Depends, FastAPI, File, HTTPException, Query, UploadFile
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import desc
 from sqlalchemy.orm import Session
 
 from backend.config import settings
 from backend.core.daily_engine import analyze_daily_data
-from backend.core.ingestion import ingest_and_standardize
+from backend.core.ingestion import (
+    compute_header_signature,
+    load_dataframe,
+    run_smart_ingestion,
+)
 from backend.core.interval_engine import analyze_interval_data
 from backend.core.ml_scoring import EXPECTED_FEATURE_COLS, get_model_version, score_meters
 from backend.db import (
     AnalysisRun,
     ConsumerRisk,
+    MappingProfile,
     MeterFeatureSnapshot,
     MeterTicketFeedback,
     get_db,
@@ -51,7 +58,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origins,
     allow_credentials="*" not in settings.cors_origins,
-    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
     allow_headers=["*"],
 )
 
@@ -98,6 +105,8 @@ def health_check():
 @app.post("/analyze")
 async def analyze_file(
     file: UploadFile = File(...),
+    column_mapping: str | None = Form(default=None),
+    save_profile: bool = Form(default=True),
     db: Session = Depends(get_db),
 ):
     raw_filename = file.filename or "upload.xlsx"
@@ -118,13 +127,96 @@ async def analyze_file(
             detail=f"Uploaded file exceeds maximum allowed size of {MAX_UPLOAD_BYTES // (1024 * 1024)} MB.",
         )
 
+    override_map: dict[str, str] | None = None
+    if column_mapping:
+        try:
+            parsed = json.loads(column_mapping)
+            if not isinstance(parsed, dict):
+                raise ValueError("column_mapping must be a JSON object.")
+            override_map = {str(k): str(v) for k, v in parsed.items() if v}
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid column_mapping JSON: {exc}") from exc
+
+    # Look up saved vendor mapping profile by SHA-256 header signature
+    saved_map: dict[str, str] | None = None
     try:
-        detected_mode, clean_df, meta = ingest_and_standardize(raw_bytes, filename=filename)
+        preview_df = load_dataframe(raw_bytes, filename=filename)
+        header_sig = compute_header_signature(list(preview_df.columns))
+        if override_map is None:
+            prof = (
+                db.query(MappingProfile)
+                .filter(MappingProfile.header_signature == header_sig)
+                .first()
+            )
+            if prof and prof.mapping_json:
+                saved_map = json.loads(prof.mapping_json)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    try:
+        ingestion = run_smart_ingestion(
+            raw_bytes,
+            filename=filename,
+            saved_mapping=saved_map,
+            override_mapping=override_map,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    ingestion_report = ingestion["ingestion_report"]
+    if ingestion["status"] == "reject":
+        return JSONResponse(
+            status_code=400,
+            content={
+                "detail": ingestion.get("reason", "File rejected by ingestion gatekeeper."),
+                "ingestion_report": ingestion_report,
+            },
+        )
+
+    if ingestion["status"] == "needs_mapping":
+        return {
+            "status": "needs_mapping",
+            "header_signature": ingestion["header_signature"],
+            "headers": ingestion["headers"],
+            "suggested_mapping": ingestion["suggested_mapping"],
+            "sample_rows": ingestion["sample_rows"],
+            "ingestion_report": ingestion_report,
+        }
+
+    # Save confirmed mapping profile for future uploads with matching header signature
+    if override_map and save_profile:
+        now_prof = datetime.now(timezone.utc)
+        existing_prof = (
+            db.query(MappingProfile)
+            .filter(MappingProfile.header_signature == ingestion_report["header_signature"])
+            .first()
+        )
+        if existing_prof:
+            existing_prof.mapping_json = json.dumps(override_map)
+            existing_prof.updated_at = now_prof
+        else:
+            db.add(
+                MappingProfile(
+                    header_signature=ingestion_report["header_signature"],
+                    profile_name=filename[:120],
+                    mapping_json=json.dumps(override_map),
+                    created_at=now_prof,
+                    updated_at=now_prof,
+                )
+            )
+        try:
+            db.commit()
+        except Exception:
+            db.rollback()
+
+    detected_mode = ingestion["mode"]
+    clean_df = ingestion["df"]
+    meta = ingestion["meta"]
+
     if detected_mode == "interval_3phase":
-        enriched_ts_df, features_df = analyze_interval_data(clean_df)
+        enriched_ts_df, features_df = analyze_interval_data(
+            clean_df, interval_minutes=meta.get("interval_minutes")
+        )
     else:
         enriched_ts_df, features_df = analyze_daily_data(clean_df)
 
@@ -255,11 +347,13 @@ async def analyze_file(
     )
 
     return {
+        "status": "accept",
         "batch_id": _format_batch_id(run_record),
         "run_id": run_id,
         "filename": filename,
         "detected_mode": detected_mode,
         "model_version": get_model_version(),
+        "ingestion_report": ingestion_report,
         "summary_kpis": {
             "total_meters": len(consumers_payload),
             "high_risk_count": high_cnt,
@@ -550,6 +644,41 @@ def trigger_model_retrain(db: Session = Depends(get_db)):
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Model retraining failed: {exc}") from exc
+
+
+@app.get("/ingestion/profiles")
+def list_mapping_profiles(db: Session = Depends(get_db)):
+    """List saved vendor column mapping profiles."""
+    rows = db.query(MappingProfile).order_by(desc(MappingProfile.updated_at)).all()
+    return {
+        "count": len(rows),
+        "profiles": [
+            {
+                "id": p.id,
+                "header_signature": p.header_signature,
+                "profile_name": p.profile_name,
+                "mapping": json.loads(p.mapping_json) if p.mapping_json else {},
+                "created_at": p.created_at.isoformat() if p.created_at else None,
+                "updated_at": p.updated_at.isoformat() if p.updated_at else None,
+            }
+            for p in rows
+        ],
+    }
+
+
+@app.delete("/ingestion/profiles/{profile_id}")
+def delete_mapping_profile(profile_id: int, db: Session = Depends(get_db)):
+    """Delete a saved column mapping profile."""
+    prof = db.query(MappingProfile).filter(MappingProfile.id == profile_id).first()
+    if prof is None:
+        raise HTTPException(status_code=404, detail=f"Mapping profile {profile_id} not found.")
+    db.delete(prof)
+    try:
+        db.commit()
+    except Exception as exc:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=f"Failed to delete profile: {exc}") from exc
+    return {"deleted": True, "id": profile_id}
 
 
 @app.get("/consumers/{meter_id}/timeseries")

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import json
 import os
 from datetime import timedelta
 from typing import Any
@@ -248,10 +249,34 @@ def api_post_json(path: str, payload: dict[str, Any], timeout: int = 30) -> tupl
         return False, f"Request failed ({BACKEND_URL}): {exc}"
 
 
-def api_upload(filename: str, content: bytes) -> tuple[bool, Any]:
+def api_upload(
+    filename: str,
+    content: bytes,
+    column_mapping: dict[str, str] | None = None,
+    save_profile: bool = True,
+) -> tuple[bool, Any]:
     try:
         files = {"file": (filename, content)}
-        resp = requests.post(f"{BACKEND_URL}/analyze", files=files, timeout=180)
+        data: dict[str, str] = {}
+        if column_mapping is not None:
+            data["column_mapping"] = json.dumps(column_mapping)
+            data["save_profile"] = "true" if save_profile else "false"
+        resp = requests.post(f"{BACKEND_URL}/analyze", files=files, data=data, timeout=180)
+        if resp.ok:
+            return True, resp.json()
+        try:
+            payload = resp.json()
+            detail = payload.get("detail", resp.text)
+        except Exception:
+            detail = resp.text
+        return False, detail
+    except Exception as exc:
+        return False, f"Upload failed ({BACKEND_URL}): {exc}"
+
+
+def api_delete(path: str, timeout: int = 20) -> tuple[bool, Any]:
+    try:
+        resp = requests.delete(f"{BACKEND_URL}{path}", timeout=timeout)
         if resp.ok:
             return True, resp.json()
         try:
@@ -260,7 +285,7 @@ def api_upload(filename: str, content: bytes) -> tuple[bool, Any]:
             detail = resp.text
         return False, detail
     except Exception as exc:
-        return False, f"Upload failed ({BACKEND_URL}): {exc}"
+        return False, f"Delete failed ({BACKEND_URL}): {exc}"
 
 
 # ---------------------------------------------------------------------------
@@ -433,9 +458,9 @@ def _apply_adaptive_plotly_theme(fig: go.Figure, height: int) -> go.Figure:
     return fig
 
 
-_VOLTAGE_CANDIDATES = ("Vavg", "avg_voltage", "voltage", "v_avg")
-_PHASE_CURR_CANDIDATES = ("Iavg", "avg_phase_current", "phase_current", "load_current", "i_avg")
-_NEUTRAL_CURR_CANDIDATES = ("Avg_NeuCurr", "avg_neutral_current", "neutral_current", "neut_curr", "i_n")
+_VOLTAGE_CANDIDATES = ("voltage_avg", "Vavg", "avg_voltage", "voltage", "v_avg")
+_PHASE_CURR_CANDIDATES = ("i_phase_avg", "Iavg", "avg_phase_current", "phase_current", "load_current", "i_avg")
+_NEUTRAL_CURR_CANDIDATES = ("i_neutral_avg", "Avg_NeuCurr", "avg_neutral_current", "neutral_current", "neut_curr", "i_n")
 
 
 def _resolve_series(df: pd.DataFrame, candidates: tuple[str, ...]) -> pd.Series | None:
@@ -740,10 +765,24 @@ if active_page == "Dashboard":
             )
 
         if analyze_clicked and uploaded is not None:
-            with st.status("Processing meter dataset with Supervised ML (v1)…", expanded=True) as status:
-                st.write("Detecting schema and standardizing timestamps…")
-                ok, result = api_upload(uploaded.name, uploaded.getvalue())
-                if ok:
+            raw_bytes = uploaded.getvalue()
+            with st.status("Running 4-stage smart ingestion & Supervised ML scoring…", expanded=True) as status:
+                st.write("Checking relevance, headers, units, cumulative registers & schema…")
+                ok, result = api_upload(uploaded.name, raw_bytes)
+                if ok and result.get("status") == "needs_mapping":
+                    st.session_state["pending_mapping"] = {
+                        "filename": uploaded.name,
+                        "bytes": raw_bytes,
+                        "payload": result,
+                    }
+                    status.update(
+                        label="Column mapping confirmation required",
+                        state="complete",
+                        expanded=False,
+                    )
+                    st.rerun()
+                elif ok:
+                    st.session_state.pop("pending_mapping", None)
                     st.session_state["last_upload_result"] = result
                     consumers = result.get("consumers", [])
                     if consumers:
@@ -758,8 +797,83 @@ if active_page == "Dashboard":
                         f"(`{result.get('detected_mode')}`, model `{result.get('model_version', 'supervised_v1')}`)"
                     )
                 else:
-                    status.update(label="Analysis failed", state="error", expanded=True)
-                    st.error(f"Analysis failed: {result}")
+                    st.session_state.pop("pending_mapping", None)
+                    status.update(label="File rejected / analysis failed", state="error", expanded=True)
+                    st.error(f"Rejected: {result}")
+
+    # Ambiguous Header Mapping Confirmation UI
+    pending = st.session_state.get("pending_mapping")
+    if pending:
+        payload = pending["payload"]
+        report = payload.get("ingestion_report", {})
+        headers = payload.get("headers", [])
+        suggested = payload.get("suggested_mapping", {})
+        sample_rows = payload.get("sample_rows", [])
+
+        with st.container(border=True):
+            st.markdown(
+                f'<div class="mm-section-title" style="margin-top:0;">Confirm Column Mapping '
+                f'<span class="mm-badge mm-badge-medium">Relevance Score: {report.get("relevance_score", 0):.1f}/100</span></div>',
+                unsafe_allow_html=True,
+            )
+            st.caption(
+                f"File **{pending['filename']}** has ambiguous column headers. "
+                "Please confirm the mapping below before writing to the database or storage."
+            )
+            if sample_rows:
+                st.dataframe(pd.DataFrame(sample_rows), use_container_width=True, hide_index=True)
+
+            field_specs = [
+                ("meter_id", "Meter ID"),
+                ("timestamp", "Timestamp"),
+                ("voltage_avg", "Voltage"),
+                ("i_phase_avg", "Avg Phase Current"),
+                ("i_neutral_avg", "Neutral Current"),
+                ("i_r", "Phase R Current"),
+                ("i_y", "Phase Y Current"),
+                ("i_b", "Phase B Current"),
+                ("energy_kwh", "Energy kWh"),
+                ("energy_kvah", "Energy kVAh"),
+                ("pf", "Power Factor"),
+            ]
+            options = ["— None —"] + headers
+            chosen_mapping: dict[str, str] = {}
+            cols_grid = st.columns(3)
+            for idx, (canon, label) in enumerate(field_specs):
+                default_raw = suggested.get(canon)
+                default_idx = options.index(default_raw) if default_raw in options else 0
+                with cols_grid[idx % 3]:
+                    sel = st.selectbox(label, options, index=default_idx, key=f"map_{canon}")
+                    if sel != "— None —":
+                        chosen_mapping[canon] = sel
+
+            remember = st.checkbox(
+                "Remember this column mapping for future uploads",
+                value=True,
+                key="remember_mapping_chk",
+            )
+            mc1, mc2, _ = st.columns([1.4, 1.0, 3.0])
+            with mc1:
+                if st.button("Confirm & Analyze", type="primary", key="confirm_map_btn", use_container_width=True):
+                    with st.spinner("Standardizing and analyzing with confirmed mapping…"):
+                        ok2, res2 = api_upload(
+                            pending["filename"],
+                            pending["bytes"],
+                            column_mapping=chosen_mapping,
+                            save_profile=remember,
+                        )
+                    if ok2 and res2.get("status") != "needs_mapping":
+                        st.session_state.pop("pending_mapping", None)
+                        st.session_state["last_upload_result"] = res2
+                        if res2.get("consumers"):
+                            st.session_state["selected_meter_id"] = res2["consumers"][0]["meter_id"]
+                        st.rerun()
+                    else:
+                        st.error(f"Confirmed mapping failed: {res2}")
+            with mc2:
+                if st.button("Cancel", key="cancel_map_btn", use_container_width=True):
+                    st.session_state.pop("pending_mapping", None)
+                    st.rerun()
 
     # Show only the analysis executed in the current session (past batches live in Batch History)
     last = st.session_state.get("last_upload_result")
@@ -798,6 +912,34 @@ if active_page == "Dashboard":
             if st.button("Clear Results", key="dashboard_clear_btn", use_container_width=True):
                 st.session_state.pop("last_upload_result", None)
                 st.rerun()
+
+        # Collapsible Ingestion & Standardization Report
+        ing_rep = last.get("ingestion_report")
+        if ing_rep:
+            with st.expander("Ingestion & Standardization Report", expanded=False):
+                ir1, ir2, ir3, ir4 = st.columns(4)
+                ir1.metric("Relevance Score", f"{float(ing_rep.get('relevance_score', 0.0)):.1f} / 100")
+                iv_min = ing_rep.get("interval_minutes")
+                ir2.metric("Granularity", f"{iv_min:.0f} min" if iv_min is not None else "—")
+                ir3.metric("Detected Mode", str(ing_rep.get("detected_mode", "—")))
+                ir4.metric("Phase Count", int(ing_rep.get("phase_count", 0)))
+
+                st.write(
+                    f"**Duplicates Removed:** {ing_rep.get('duplicates_removed', 0)} · "
+                    f"**Rollovers Flagged:** {ing_rep.get('rollovers_flagged', 0)} · "
+                    f"**Profile Used:** {'Yes' if ing_rep.get('profile_used') else 'No'}"
+                )
+                if ing_rep.get("conversions_applied"):
+                    st.write("**Conversions Applied:** " + "; ".join(ing_rep["conversions_applied"]))
+                if ing_rep.get("missing_sensors"):
+                    st.write("**Missing Sensors (kept null):** " + ", ".join(ing_rep["missing_sensors"]))
+                if ing_rep.get("validation_warnings"):
+                    st.warning("Validation warnings: " + "; ".join(ing_rep["validation_warnings"]))
+                if ing_rep.get("mapped_columns"):
+                    map_df = pd.DataFrame(
+                        [{"Raw Column": k, "Canonical Field": v} for k, v in ing_rep["mapped_columns"].items()]
+                    )
+                    st.dataframe(map_df, use_container_width=True, hide_index=True)
 
         render_risk_table(consumers_to_show, key_prefix="dashboard")
     else:
@@ -987,6 +1129,29 @@ elif active_page == "Batch History":
                             st.rerun()
             else:
                 st.error(f"Could not load batch report: {rep}")
+
+    # Saved vendor mapping profiles management
+    with st.expander("Saved Mapping Profiles", expanded=False):
+        ok_p, p_data = api_get("/ingestion/profiles")
+        profiles = p_data.get("profiles", []) if ok_p else []
+        if not profiles:
+            st.caption("No saved mapping profiles yet. Confirming an ambiguous file saves one automatically.")
+        else:
+            for prof in profiles:
+                pc1, pc2 = st.columns([4.5, 1.0])
+                with pc1:
+                    st.write(
+                        f"**{prof.get('profile_name') or 'Profile'}** · "
+                        f"`{prof['header_signature'][:12]}…` · "
+                        f"{len(prof.get('mapping', {}))} mapped columns"
+                    )
+                with pc2:
+                    if st.button("Delete", key=f"del_prof_{prof['id']}", use_container_width=True):
+                        ok_d, d_res = api_delete(f"/ingestion/profiles/{prof['id']}")
+                        if ok_d:
+                            st.rerun()
+                        else:
+                            st.error(str(d_res))
 
 # ---------------------------------------------------------------------------
 # D. TICKETS & FEEDBACK

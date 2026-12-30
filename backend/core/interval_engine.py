@@ -12,12 +12,20 @@ MIN_STEP_SPIKE_AMPS = 2.0
 INTERVAL_HOURS = 0.25  # 15-minute interval
 
 
-def analyze_interval_data(df: pl.DataFrame) -> tuple[pl.DataFrame, pl.DataFrame]:
-    """Apply changeover detection rules on standardized 15-minute 3-phase data.
+def analyze_interval_data(
+    df: pl.DataFrame,
+    interval_minutes: float | None = None,
+) -> tuple[pl.DataFrame, pl.DataFrame]:
+    """Apply changeover detection rules on standardized interval data.
 
-    Returns:
-        (enriched_timeseries_df, per_meter_features_df)
+    Uses dynamic `interval_minutes` (default 15 min) so flatline hour durations
+    are accurate for 15-min, 30-min, and hourly datasets.
     """
+    interval_hours = (
+        float(interval_minutes) / 60.0
+        if (interval_minutes is not None and interval_minutes > 0)
+        else INTERVAL_HOURS
+    )
     if df.height == 0:
         empty_ts = df.clone()
         empty_features = pl.DataFrame(
@@ -40,6 +48,16 @@ def analyze_interval_data(df: pl.DataFrame) -> tuple[pl.DataFrame, pl.DataFrame]
 
     ordered = df.sort(["meter_id", "timestamp"])
 
+    has_any_phase = any(
+        c in ordered.columns and not ordered.get_column(c).is_null().all()
+        for c in ("IR", "IY", "IB")
+    )
+    phase_spread_expr = (
+        (pl.max_horizontal(["IR", "IY", "IB"]) - pl.min_horizontal(["IR", "IY", "IB"]))
+        if has_any_phase
+        else pl.lit(None, dtype=pl.Float64)
+    ).alias("phase_spread")
+
     # Step 1: Outage filter, zero/baseline load flag, rolling delta, imbalance, spread
     enriched = ordered.with_columns(
         (pl.col("Vavg").is_not_null() & (pl.col("Vavg") < OUTAGE_VOLTAGE_THRESHOLD))
@@ -49,9 +67,7 @@ def analyze_interval_data(df: pl.DataFrame) -> tuple[pl.DataFrame, pl.DataFrame]
             pl.col("Iavg") - pl.col("Iavg").shift(1).over("meter_id")
         ).alias("iavg_delta"),
         (pl.col("Iavg") - pl.col("Avg_NeuCurr")).abs().alias("neutral_imbalance"),
-        (
-            pl.max_horizontal(["IR", "IY", "IB"]) - pl.min_horizontal(["IR", "IY", "IB"])
-        ).alias("phase_spread"),
+        phase_spread_expr,
     )
 
     enriched = enriched.with_columns(
@@ -122,7 +138,7 @@ def analyze_interval_data(df: pl.DataFrame) -> tuple[pl.DataFrame, pl.DataFrame]
         .agg(pl.len().alias("_run_len"))
         .filter(pl.col("_run_len") >= 2)
         .group_by("meter_id")
-        .agg((pl.col("_run_len").sum() * INTERVAL_HOURS).alias("recurring_flatline_hours"))
+        .agg((pl.col("_run_len").sum() * interval_hours).alias("recurring_flatline_hours"))
     )
 
     # Drop internal helper columns from timeseries output

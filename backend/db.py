@@ -96,6 +96,17 @@ class ModelTrainingRun(Base):
     trained_at = Column(DateTime, nullable=False, default=lambda: datetime.now(timezone.utc))
 
 
+class MappingProfile(Base):
+    __tablename__ = "mapping_profiles"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    header_signature = Column(String(64), unique=True, nullable=False, index=True)
+    profile_name = Column(String(255), nullable=True)
+    mapping_json = Column(Text, nullable=False, default="{}")
+    created_at = Column(DateTime, nullable=False, default=lambda: datetime.now(timezone.utc))
+    updated_at = Column(DateTime, nullable=False, default=lambda: datetime.now(timezone.utc))
+
+
 _connect_args = {}
 if not settings.use_cloud_db:
     _connect_args = {"check_same_thread": False}
