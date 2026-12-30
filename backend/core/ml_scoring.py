@@ -22,9 +22,17 @@ EXPECTED_FEATURE_COLS = [
     "mean_pf",
 ]
 
+INTERVAL_FEATURE_COLS = [
+    "zero_load_ratio",
+    "max_step_spike",
+    "mean_neutral_imbalance",
+    "max_phase_spread",
+    "recurring_flatline_hours",
+    "step_spike_count",
+]
 
-def load_model_artifact(path: Path = MODEL_ARTIFACT_PATH) -> dict:
-    """Load the serialized supervised model bundle once at startup."""
+
+def _load_artifact_generic(path: Path, expected_cols: list[str]) -> dict:
     if not path.exists():
         raise FileNotFoundError(
             f"Supervised model artifact not found at '{path}'. "
@@ -37,12 +45,22 @@ def load_model_artifact(path: Path = MODEL_ARTIFACT_PATH) -> dict:
         raise RuntimeError(
             f"Invalid supervised model artifact at '{path}': missing keys {sorted(missing)}"
         )
-    if list(artifact["feature_cols"]) != EXPECTED_FEATURE_COLS:
+    if list(artifact["feature_cols"]) != expected_cols:
         raise RuntimeError(
             f"Feature schema mismatch in '{path}': "
-            f"expected {EXPECTED_FEATURE_COLS}, got {list(artifact['feature_cols'])}"
+            f"expected {expected_cols}, got {list(artifact['feature_cols'])}"
         )
     return artifact
+
+
+def load_model_artifact(path: Path = MODEL_ARTIFACT_PATH) -> dict:
+    """Load the serialized daily supervised model bundle."""
+    return _load_artifact_generic(path, EXPECTED_FEATURE_COLS)
+
+
+def load_interval_model_artifact(path: Path) -> dict:
+    """Load a serialized interval_3phase supervised model bundle."""
+    return _load_artifact_generic(path, INTERVAL_FEATURE_COLS)
 
 
 _LOCK = threading.RLock()
@@ -53,9 +71,15 @@ MODEL_VERSION: str = str(_ARTIFACT["model_version"])
 _ACTIVE_ARTIFACT_PATH: Path = MODEL_ARTIFACT_PATH
 _TRAINED_AT: str | None = _ARTIFACT.get("trained_at")
 
+# Optional hot-reloaded supervised model for interval_3phase mode
+_INTERVAL_MODEL = None
+_INTERVAL_MODEL_VERSION: str | None = None
+_INTERVAL_ARTIFACT_PATH: Path | None = None
+_INTERVAL_TRAINED_AT: str | None = None
+
 
 def reload_active_model(path: Path | None = None) -> dict:
-    """Atomically reload the active supervised model artifact in memory."""
+    """Atomically reload the active daily supervised model artifact in memory."""
     global _ARTIFACT, _MODEL, FEATURE_COLS, MODEL_VERSION, _ACTIVE_ARTIFACT_PATH, _TRAINED_AT
     target_path = Path(path).resolve() if path is not None else MODEL_ARTIFACT_PATH
     artifact = load_model_artifact(target_path)
@@ -69,14 +93,37 @@ def reload_active_model(path: Path | None = None) -> dict:
     return get_active_model_info()
 
 
+def reload_interval_model(path: Path) -> dict:
+    """Atomically load/hot-reload an interval_3phase supervised model artifact."""
+    global _INTERVAL_MODEL, _INTERVAL_MODEL_VERSION, _INTERVAL_ARTIFACT_PATH, _INTERVAL_TRAINED_AT
+    target_path = Path(path).resolve()
+    artifact = load_interval_model_artifact(target_path)
+    with _LOCK:
+        _INTERVAL_MODEL = artifact["model"]
+        _INTERVAL_MODEL_VERSION = str(artifact["model_version"])
+        _INTERVAL_ARTIFACT_PATH = target_path
+        _INTERVAL_TRAINED_AT = artifact.get("trained_at")
+    return get_interval_model_info()
+
+
+def clear_interval_model() -> None:
+    """Reset the optional interval supervised model (used by tests)."""
+    global _INTERVAL_MODEL, _INTERVAL_MODEL_VERSION, _INTERVAL_ARTIFACT_PATH, _INTERVAL_TRAINED_AT
+    with _LOCK:
+        _INTERVAL_MODEL = None
+        _INTERVAL_MODEL_VERSION = None
+        _INTERVAL_ARTIFACT_PATH = None
+        _INTERVAL_TRAINED_AT = None
+
+
 def get_model_version() -> str:
-    """Return the currently loaded model version string."""
+    """Return the currently loaded daily model version string."""
     with _LOCK:
         return MODEL_VERSION
 
 
 def get_active_model_info() -> dict:
-    """Return metadata for the currently loaded model."""
+    """Return metadata for the currently loaded daily model."""
     with _LOCK:
         return {
             "model_version": MODEL_VERSION,
@@ -84,6 +131,39 @@ def get_active_model_info() -> dict:
             "artifact_path": str(_ACTIVE_ARTIFACT_PATH),
             "feature_cols": list(FEATURE_COLS),
         }
+
+
+def get_interval_model_info() -> dict:
+    """Return metadata for the optional loaded interval_3phase model."""
+    with _LOCK:
+        return {
+            "model_version": _INTERVAL_MODEL_VERSION,
+            "trained_at": _INTERVAL_TRAINED_AT,
+            "artifact_path": str(_INTERVAL_ARTIFACT_PATH) if _INTERVAL_ARTIFACT_PATH else None,
+            "feature_cols": list(INTERVAL_FEATURE_COLS),
+        }
+
+
+def _predict_interval_supervised_proba(interval_features_df: pl.DataFrame) -> np.ndarray | None:
+    """Return calibrated probability * 100 from the optional interval model, or None if inactive."""
+    with _LOCK:
+        model = _INTERVAL_MODEL
+    if model is None:
+        return None
+    missing = [c for c in INTERVAL_FEATURE_COLS if c not in interval_features_df.columns]
+    if missing:
+        raise ValueError(f"Missing required interval features for supervised scoring: {missing}")
+
+    X = (
+        interval_features_df.select(INTERVAL_FEATURE_COLS)
+        .with_columns(
+            [pl.col(c).cast(pl.Float64, strict=False).fill_null(0.0).fill_nan(0.0) for c in INTERVAL_FEATURE_COLS]
+        )
+        .to_numpy()
+    )
+    X = np.nan_to_num(X, nan=0.0, posinf=0.0, neginf=0.0)
+    probs = model.predict_proba(X)[:, 1] * 100.0
+    return np.clip(probs, 0.0, 100.0)
 
 
 def _classify_risk_level(score: float) -> str:
@@ -260,12 +340,24 @@ def score_meters(
             reason_tags_list.append("; ".join(tags))
 
     elif mode == "interval_3phase":
-        daily_ml_map = _rollup_interval_to_daily_ml_scores(ts_df) if ts_df is not None else None
-        for row in features_df.to_dicts():
+        interval_probs = _predict_interval_supervised_proba(features_df)
+        daily_ml_map = (
+            _rollup_interval_to_daily_ml_scores(ts_df)
+            if (interval_probs is None and ts_df is not None)
+            else None
+        )
+        if interval_probs is not None:
+            with _LOCK:
+                current_version = _INTERVAL_MODEL_VERSION or current_version
+
+        for idx, row in enumerate(features_df.to_dicts()):
             mid = str(row["meter_id"])
             r_score, tags = _interval_rule_score_and_tags(row)
 
-            if daily_ml_map is not None and mid in daily_ml_map:
+            if interval_probs is not None:
+                m_score = float(interval_probs[idx])
+                combined = 0.75 * m_score + 0.25 * r_score
+            elif daily_ml_map is not None and mid in daily_ml_map:
                 m_score = float(daily_ml_map[mid])
                 combined = 0.75 * m_score + 0.25 * r_score
             else:

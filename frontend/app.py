@@ -1010,9 +1010,17 @@ elif active_page == "Tickets & Feedback":
             st.markdown('<div class="mm-section-title" style="margin-top:0;">Model Feedback Loop</div>', unsafe_allow_html=True)
             mf1, mf2, mf3, mf4 = st.columns([1.4, 1.8, 1.5, 1.4])
             with mf1:
+                int_ver = m_data.get("active_interval_model_version")
+                int_badge = (
+                    f' <span class="mm-badge mm-badge-mode">{int_ver}</span>'
+                    if int_ver
+                    else ""
+                )
                 st.markdown(
                     f'<div class="mm-kpi-label">Active Model Version</div>'
-                    f'<div style="margin-top:0.2rem;"><span class="mm-badge mm-badge-model">{m_data.get("active_model_version", "supervised_v1")}</span></div>',
+                    f'<div style="margin-top:0.2rem;display:flex;gap:0.3rem;flex-wrap:wrap;">'
+                    f'<span class="mm-badge mm-badge-model">{m_data.get("active_model_version", "supervised_v1")}</span>'
+                    f'{int_badge}</div>',
                     unsafe_allow_html=True,
                 )
             with mf2:
@@ -1023,12 +1031,12 @@ elif active_page == "Tickets & Feedback":
                     unsafe_allow_html=True,
                 )
             with mf3:
-                ready_cnt = int(m_data.get("ready_daily_feedback", 0))
-                new_cnt = int(m_data.get("new_labels_since_last_train", 0))
+                ready_daily = int(m_data.get("ready_daily_feedback", 0))
+                ready_interval = int(m_data.get("ready_interval_feedback", 0))
                 st.markdown(
-                    f'<div class="mm-kpi-label">Ready for Retrain (Daily)</div>'
+                    f'<div class="mm-kpi-label">Ready for Retrain</div>'
                     f'<div style="font-size:0.95rem;font-weight:700;margin-top:0.15rem;">'
-                    f'{ready_cnt} ready ({new_cnt} new)</div>',
+                    f'{ready_daily} Daily · {ready_interval} Interval</div>',
                     unsafe_allow_html=True,
                 )
             with mf4:
@@ -1041,9 +1049,10 @@ elif active_page == "Tickets & Feedback":
                     with st.spinner("Retraining supervised model with verified field feedback..."):
                         ok_ret, ret_res = api_post_json("/model/retrain", {}, timeout=90)
                     if ok_ret:
+                        modes_str = ", ".join(ret_res.get("retrained_modes", []))
                         metrics = ret_res.get("metrics", {})
                         st.success(
-                            f"Hot-reloaded **{ret_res['model_version']}** using "
+                            f"Hot-reloaded **{ret_res['model_version']}** ({modes_str}) using "
                             f"**{ret_res['feedback_samples_used']}** verified feedback samples "
                             f"(Acc: `{metrics.get('accuracy')}`, Recall: `{metrics.get('recall')}`, "
                             f"Base OK Acc: `{metrics.get('base_ok_accuracy')}`)."

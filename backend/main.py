@@ -28,7 +28,7 @@ from backend.db import (
     get_db,
     init_db,
 )
-from backend.retrain import get_feedback_status, retrain_daily_model
+from backend.retrain import get_feedback_status, retrain_available_models
 from backend.storage import read_meter_timeseries, save_parquet
 
 
@@ -541,10 +541,9 @@ def model_feedback_status(db: Session = Depends(get_db)):
 
 @app.post("/model/retrain")
 def trigger_model_retrain(db: Session = Depends(get_db)):
-    """Retrain the daily supervised classifier with verified field feedback and hot-reload."""
+    """Retrain daily_energy and/or interval_3phase models with verified feedback and hot-reload."""
     try:
-        result = retrain_daily_model(db)
-        return result
+        return retrain_available_models(db)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except RuntimeError as exc:

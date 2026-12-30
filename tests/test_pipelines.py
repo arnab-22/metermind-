@@ -533,3 +533,109 @@ class TestClosedLoopRetraining:
             app.dependency_overrides.clear()
             reload_active_model(MODEL_ARTIFACT_PATH)
             test_engine.dispose()
+
+    def test_interval_feedback_retrain_and_hot_reload(self, tmp_path, monkeypatch):
+        from fastapi.testclient import TestClient
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import sessionmaker
+
+        import backend.retrain as retrain_mod
+        from backend.core.ml_scoring import (
+            clear_interval_model,
+            get_interval_model_info,
+        )
+        from backend.db import Base, ConsumerRisk, MeterFeatureSnapshot, ModelTrainingRun, get_db
+        from backend.main import app
+
+        db_file = tmp_path / "test_interval_retrain.db"
+        test_engine = create_engine(
+            f"sqlite:///{db_file.as_posix()}",
+            connect_args={"check_same_thread": False},
+        )
+        TestingSession = sessionmaker(autocommit=False, autoflush=False, bind=test_engine)
+        Base.metadata.create_all(bind=test_engine)
+
+        seed = TestingSession()
+        seed.add(
+            ConsumerRisk(
+                meter_id="INT-SUS-01",
+                detected_mode="interval_3phase",
+                risk_score=78.0,
+                risk_level="High",
+                rule_score=80.0,
+                ml_score=75.0,
+                reason_tags="Active voltage with zero/baseline load",
+                metrics_json={},
+                run_id="run_int_001",
+                storage_path="",
+            )
+        )
+        seed.add(
+            MeterFeatureSnapshot(
+                run_id="run_int_001",
+                meter_id="INT-SUS-01",
+                detected_mode="interval_3phase",
+                features_json={
+                    "zero_load_ratio": 0.68,
+                    "max_step_spike": 9.5,
+                    "mean_neutral_imbalance": 4.1,
+                    "max_phase_spread": 13.8,
+                    "recurring_flatline_hours": 21.0,
+                    "step_spike_count": 7,
+                },
+            )
+        )
+        seed.commit()
+        seed.close()
+
+        def _override_get_db():
+            db = TestingSession()
+            try:
+                yield db
+            finally:
+                db.close()
+
+        monkeypatch.setattr(retrain_mod, "MODELS_DIR", tmp_path / "models")
+        app.dependency_overrides[get_db] = _override_get_db
+        try:
+            client = TestClient(app)
+
+            # Log verified feedback on interval_3phase meter
+            fb = client.post(
+                "/tickets/update",
+                json={
+                    "meter_id": "INT-SUS-01",
+                    "raise_ticket": True,
+                    "inspection_status": "Completed",
+                    "feedback_label": "Booked as Theft",
+                },
+            )
+            assert fb.status_code == 200
+
+            # Status reports 0 Daily, 1 Interval ready
+            st_resp = client.get("/model/feedback-status")
+            assert st_resp.status_code == 200
+            st_json = st_resp.json()
+            assert st_json["ready_daily_feedback"] == 0
+            assert st_json["ready_interval_feedback"] == 1
+            assert st_json["total_ready_feedback"] == 1
+
+            # Retrain automatically picks interval_3phase
+            ret = client.post("/model/retrain")
+            assert ret.status_code == 200
+            ret_json = ret.json()
+            assert ret_json["retrained_modes"] == ["interval_3phase"]
+            assert ret_json["model_version"] == "interval_changeover_v1.1"
+            assert ret_json["feedback_samples_used"] == 1
+            assert get_interval_model_info()["model_version"] == "interval_changeover_v1.1"
+
+            # Training run recorded in DB
+            check_db = TestingSession()
+            runs = check_db.query(ModelTrainingRun).all()
+            assert len(runs) == 1
+            assert runs[0].model_version == "interval_changeover_v1.1"
+            check_db.close()
+        finally:
+            app.dependency_overrides.clear()
+            clear_interval_model()
+            test_engine.dispose()
