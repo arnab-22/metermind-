@@ -283,17 +283,17 @@ class TestTicketsAndBatchEndpoints:
         TestingSession = sessionmaker(autocommit=False, autoflush=False, bind=test_engine)
         Base.metadata.create_all(bind=test_engine)
 
-        # Seed a batch run and a high-risk consumer
+        # Seed a batch run, a high-risk consumer, and a low-risk consumer
         seed = TestingSession()
         seed.add(
             AnalysisRun(
                 run_id="run_test_001",
                 filename="suspect.xlsx",
                 detected_mode="daily_energy",
-                meter_count=1,
+                meter_count=2,
                 high_risk_count=1,
                 medium_risk_count=0,
-                low_risk_count=0,
+                low_risk_count=1,
                 total_rows=30,
                 dropped_rows=0,
                 storage_path="",
@@ -308,6 +308,20 @@ class TestTicketsAndBatchEndpoints:
                 rule_score=75.0,
                 ml_score=95.5,
                 reason_tags="Prolonged zero-consumption streak (15 consecutive days)",
+                metrics_json={},
+                run_id="run_test_001",
+                storage_path="",
+            )
+        )
+        seed.add(
+            ConsumerRisk(
+                meter_id="TWST1732545",
+                detected_mode="daily_energy",
+                risk_score=18.2,
+                risk_level="Low",
+                rule_score=10.0,
+                ml_score=18.2,
+                reason_tags="Normal daily energy profile",
                 metrics_json={},
                 run_id="run_test_001",
                 storage_path="",
@@ -375,6 +389,27 @@ class TestTicketsAndBatchEndpoints:
                 json={"meter_id": "MTR-HIGH-01", "feedback_label": "Invalid"},
             )
             assert bad.status_code == 400
+
+            # Case-insensitive search finds non-high-risk analyzed meter
+            search_resp = client.get("/tickets", params={"meter_id": "twst1732"})
+            assert search_resp.status_code == 200
+            search_json = search_resp.json()
+            assert search_json["count"] == 1
+            assert search_json["tickets"][0]["meter_id"] == "TWST1732545"
+            assert search_json["tickets"][0]["risk_level"] == "Low"
+
+            # Raising ticket for non-high-risk meter works
+            u_low = client.post(
+                "/tickets/update",
+                json={"meter_id": "TWST1732545", "raise_ticket": True},
+            )
+            assert u_low.status_code == 200
+            assert u_low.json()["ticket_id"] == "TK-1002"
+
+            # Unknown meter search returns empty list
+            miss_resp = client.get("/tickets", params={"meter_id": "DOES-NOT-EXIST"})
+            assert miss_resp.status_code == 200
+            assert miss_resp.json()["count"] == 0
         finally:
             app.dependency_overrides.clear()
             test_engine.dispose()

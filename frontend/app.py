@@ -1005,9 +1005,12 @@ elif active_page == "Tickets & Feedback":
         unsafe_allow_html=True,
     )
 
-    with st.spinner("Loading model feedback loop & high-risk tickets…"):
+    active_search = (st.session_state.get("ticket_search_query") or "").strip()
+    ticket_params = {"meter_id": active_search} if active_search else None
+
+    with st.spinner("Loading model feedback loop & tickets…"):
         ok_m, m_data = api_get("/model/feedback-status")
-        ok_t, t_data = api_get("/tickets")
+        ok_t, t_data = api_get("/tickets", params=ticket_params)
 
     if ok_m:
         with st.container(border=True):
@@ -1081,10 +1084,37 @@ elif active_page == "Tickets & Feedback":
                     unsafe_allow_html=True,
                 )
 
+        # Compact Meter ID search bar
+        s_in, s_btn, c_btn = st.columns([3.8, 1.0, 0.9])
+        with s_in:
+            search_text = st.text_input(
+                "Search by Meter ID",
+                value=active_search,
+                placeholder="Search by Meter ID (e.g., TWST1732545)...",
+                label_visibility="collapsed",
+                key="ticket_search_input",
+            )
+        with s_btn:
+            if st.button("Search", key="ticket_search_btn", type="primary", use_container_width=True):
+                st.session_state["ticket_search_query"] = search_text.strip()
+                st.rerun()
+        with c_btn:
+            if st.button("Clear", key="ticket_clear_btn", use_container_width=True):
+                st.session_state["ticket_search_query"] = ""
+                st.rerun()
+
         if not tickets:
-            st.info("No high-risk meters (Risk Score >= 70) currently require tickets.")
+            if active_search:
+                st.info(f"No analyzed meter found matching '{active_search}'.")
+            else:
+                st.info("No high-risk meters (Risk Score >= 70) currently require tickets.")
         else:
-            st.markdown('<div class="mm-section-title">High-Risk Meters Queue</div>', unsafe_allow_html=True)
+            queue_title = (
+                f"Search Results for '{active_search}' ({len(tickets)})"
+                if active_search
+                else "High-Risk Meters Queue"
+            )
+            st.markdown(f'<div class="mm-section-title">{queue_title}</div>', unsafe_allow_html=True)
             for item in tickets:
                 mid = item["meter_id"]
                 tid = item.get("ticket_id")

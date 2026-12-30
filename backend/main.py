@@ -374,21 +374,35 @@ def get_run_report(run_id: str, db: Session = Depends(get_db)):
 
 
 @app.get("/tickets")
-def list_tickets(db: Session = Depends(get_db)):
-    """Return high-risk meters merged with ticket/feedback state, sorted by risk_score DESC."""
-    ticket_rows = {
-        t.meter_id: t for t in db.query(MeterTicketFeedback).all()
-    }
-    high_risk_consumers = (
-        db.query(ConsumerRisk)
-        .filter(ConsumerRisk.risk_score >= 70.0)
-        .order_by(desc(ConsumerRisk.risk_score), ConsumerRisk.meter_id)
-        .all()
-    )
+def list_tickets(
+    meter_id: str | None = Query(default=None, description="Optional case-insensitive Meter ID search across all analyzed meters"),
+    db: Session = Depends(get_db),
+):
+    """Return high-risk meters (or all meters matching meter_id search) merged with ticket/feedback state."""
+    all_ticket_rows = db.query(MeterTicketFeedback).all()
+    ticket_rows = {t.meter_id: t for t in all_ticket_rows}
+
+    search_query = (meter_id or "").strip()
+    if search_query:
+        matched_consumers = (
+            db.query(ConsumerRisk)
+            .filter(ConsumerRisk.meter_id.ilike(f"%{search_query}%"))
+            .order_by(desc(ConsumerRisk.risk_score), ConsumerRisk.meter_id)
+            .all()
+        )
+        include_extra_tickets = False
+    else:
+        matched_consumers = (
+            db.query(ConsumerRisk)
+            .filter(ConsumerRisk.risk_score >= 70.0)
+            .order_by(desc(ConsumerRisk.risk_score), ConsumerRisk.meter_id)
+            .all()
+        )
+        include_extra_tickets = True
 
     seen_ids = set()
     items: list[dict[str, Any]] = []
-    for c in high_risk_consumers:
+    for c in matched_consumers:
         seen_ids.add(c.meter_id)
         t = ticket_rows.get(c.meter_id)
         items.append(
@@ -407,9 +421,13 @@ def list_tickets(db: Session = Depends(get_db)):
             }
         )
 
-    # Also include any meter that already has a ticket/feedback row even if later re-scored lower
+    # Include any ticket/feedback row not already in the list (or matching search)
     for mid, t in ticket_rows.items():
         if mid in seen_ids:
+            continue
+        if search_query and search_query.lower() not in mid.lower():
+            continue
+        if not include_extra_tickets and not search_query:
             continue
         items.append(
             {
@@ -429,16 +447,16 @@ def list_tickets(db: Session = Depends(get_db)):
 
     items.sort(key=lambda x: (-x["risk_score"], x["meter_id"]))
 
+    # Summary KPIs reflect all persisted tickets globally
     unresolved_tickets = sum(
-        1
-        for x in items
-        if x["ticket_id"] and x["inspection_status"] != "Completed"
+        1 for t in all_ticket_rows if t.ticket_id and t.inspection_status != "Completed"
     )
-    theft_confirmed = sum(1 for x in items if x["feedback_label"] == "Booked as Theft")
-    false_positives = sum(1 for x in items if x["feedback_label"] == "False Positive")
+    theft_confirmed = sum(1 for t in all_ticket_rows if t.feedback_label == "Booked as Theft")
+    false_positives = sum(1 for t in all_ticket_rows if t.feedback_label == "False Positive")
 
     return {
         "count": len(items),
+        "search_query": search_query or None,
         "summary": {
             "unresolved_tickets": unresolved_tickets,
             "theft_confirmed": theft_confirmed,
