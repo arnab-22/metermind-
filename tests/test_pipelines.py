@@ -596,6 +596,7 @@ class TestClosedLoopRetraining:
                 db.close()
 
         monkeypatch.setattr(retrain_mod, "MODELS_DIR", tmp_path / "models")
+        monkeypatch.setattr(retrain_mod.settings, "r2_bucket_name", "")
         app.dependency_overrides[get_db] = _override_get_db
         try:
             client = TestClient(app)
@@ -844,6 +845,7 @@ class TestSmartIngestionGatekeeper:
 
         client, TestingSession, app, test_engine = self._make_isolated_client(tmp_path, monkeypatch)
         monkeypatch.setattr(retrain_mod, "MODELS_DIR", tmp_path / "models")
+        monkeypatch.setattr(retrain_mod.settings, "r2_bucket_name", "")
         try:
             csv_data = (
                 "meter_id,timestamp,Vavg,Iavg,Int-kWh-I\n"
@@ -993,3 +995,299 @@ class TestSmartIngestionGatekeeper:
         assert parsed[0]["val_nan"] is None
         assert parsed[0]["val_inf"] is None
         assert parsed[0]["val_ok"] == pytest.approx(12.3)
+
+
+class TestProductionDurability:
+    def _make_isolated_env(self, tmp_path, monkeypatch):
+        from fastapi.testclient import TestClient
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import sessionmaker
+
+        import backend.main as main_mod
+        import backend.retrain as retrain_mod
+        from backend.db import Base, get_db
+        from backend.main import app
+
+        db_file = tmp_path / "test_durability.db"
+        test_engine = create_engine(
+            f"sqlite:///{db_file.as_posix()}",
+            connect_args={"check_same_thread": False},
+        )
+        TestingSession = sessionmaker(autocommit=False, autoflush=False, bind=test_engine)
+        Base.metadata.create_all(bind=test_engine)
+
+        def _override_get_db():
+            db = TestingSession()
+            try:
+                yield db
+            finally:
+                db.close()
+
+        fake_bucket: dict[str, bytes] = {}
+
+        def _fake_upload(key: str, data: bytes) -> tuple[str, str]:
+            fake_bucket[key] = data
+            return "backblaze_b2", key
+
+        def _fake_download(key: str, _backend: str) -> bytes:
+            if key not in fake_bucket:
+                raise FileNotFoundError(f"Missing {key}")
+            return fake_bucket[key]
+
+        monkeypatch.setattr(retrain_mod, "MODELS_DIR", tmp_path / "models")
+        monkeypatch.setattr(retrain_mod, "upload_model_bytes", _fake_upload)
+        monkeypatch.setattr(retrain_mod, "download_model_bytes", _fake_download)
+        monkeypatch.setattr(main_mod.settings, "r2_endpoint_url", "https://s3.eu-central-003.backblazeb2.com")
+        monkeypatch.setattr(main_mod.settings, "r2_access_key_id", "test-key")
+        monkeypatch.setattr(main_mod.settings, "r2_secret_access_key", "test-secret")
+        monkeypatch.setattr(main_mod.settings, "r2_bucket_name", "test-bucket")
+
+        app.dependency_overrides[get_db] = _override_get_db
+        return TestClient(app), TestingSession, app, test_engine, fake_bucket
+
+    def test_retrain_persists_to_b2_and_restores_on_startup(self, tmp_path, monkeypatch):
+        import backend.retrain as retrain_mod
+        from backend.core.ml_scoring import clear_interval_model, get_interval_model_info
+        from backend.db import ConsumerRisk, MeterFeatureSnapshot, ModelArtifact
+
+        client, TestingSession, app, test_engine, fake_bucket = self._make_isolated_env(tmp_path, monkeypatch)
+        try:
+            seed = TestingSession()
+            seed.add(
+                ConsumerRisk(
+                    meter_id="INT-DUR-01",
+                    detected_mode="interval_3phase",
+                    risk_score=80.0,
+                    risk_level="High",
+                    rule_score=80.0,
+                    ml_score=80.0,
+                    reason_tags="flatline",
+                    metrics_json={},
+                    run_id="r1",
+                    storage_path="",
+                )
+            )
+            seed.add(
+                MeterFeatureSnapshot(
+                    run_id="r1",
+                    meter_id="INT-DUR-01",
+                    detected_mode="interval_3phase",
+                    features_json={
+                        "zero_load_ratio": 0.7,
+                        "max_step_spike": 9.0,
+                        "mean_neutral_imbalance": 4.0,
+                        "max_phase_spread": 13.0,
+                        "recurring_flatline_hours": 20.0,
+                        "step_spike_count": 7,
+                    },
+                )
+            )
+            seed.commit()
+            seed.close()
+
+            assert client.post(
+                "/tickets/update",
+                json={"meter_id": "INT-DUR-01", "feedback_label": "Booked as Theft"},
+            ).status_code == 200
+
+            ret = client.post("/model/retrain")
+            assert ret.status_code == 200
+            ver = ret.json()["model_version"]
+            assert ver == "interval_changeover_v1.1"
+            assert any(k.endswith(f"{ver}.joblib") for k in fake_bucket.keys())
+
+            db = TestingSession()
+            art = db.query(ModelArtifact).filter(ModelArtifact.version == ver).first()
+            assert art is not None
+            assert art.is_active is True
+            assert art.storage_backend == "backblaze_b2"
+            assert len(art.sha256) == 64
+
+            # Simulate container restart: clear memory + delete local file -> restore from B2
+            clear_interval_model()
+            for p in (tmp_path / "models").glob("*.joblib"):
+                p.unlink()
+
+            restored = retrain_mod.restore_active_models_from_db(db, models_dir=tmp_path / "models")
+            assert restored["interval_3phase"] == ver
+            assert get_interval_model_info()["model_version"] == ver
+            db.close()
+        finally:
+            app.dependency_overrides.clear()
+            clear_interval_model()
+            test_engine.dispose()
+
+    def test_startup_restore_rejects_tampered_sha256(self, tmp_path, monkeypatch):
+        import backend.retrain as retrain_mod
+        from backend.core.ml_scoring import clear_interval_model, get_interval_model_info
+        from backend.db import ModelArtifact
+
+        client, TestingSession, app, test_engine, fake_bucket = self._make_isolated_env(tmp_path, monkeypatch)
+        try:
+            key = "models/interval_3phase/interval_changeover_v1.9.joblib"
+            fake_bucket[key] = b"corrupted-bytes"
+
+            db = TestingSession()
+            db.add(
+                ModelArtifact(
+                    model_mode="interval_3phase",
+                    version="interval_changeover_v1.9",
+                    storage_backend="backblaze_b2",
+                    storage_key=key,
+                    sha256="0" * 64,
+                    is_active=True,
+                )
+            )
+            db.commit()
+
+            # Must not crash; falls back cleanly with no interval model loaded
+            restored = retrain_mod.restore_active_models_from_db(db, models_dir=tmp_path / "models")
+            assert restored["interval_3phase"] is None
+            assert get_interval_model_info()["model_version"] is None
+            db.close()
+        finally:
+            app.dependency_overrides.clear()
+            clear_interval_model()
+            test_engine.dispose()
+
+    def test_model_rollback_and_404(self, tmp_path, monkeypatch):
+        from backend.core.ml_scoring import clear_interval_model, get_interval_model_info
+        from backend.db import ConsumerRisk, MeterFeatureSnapshot, ModelArtifact
+
+        client, TestingSession, app, test_engine, _ = self._make_isolated_env(tmp_path, monkeypatch)
+        try:
+            seed = TestingSession()
+            seed.add(
+                ConsumerRisk(
+                    meter_id="INT-RB-01",
+                    detected_mode="interval_3phase",
+                    risk_score=85.0,
+                    risk_level="High",
+                    rule_score=80.0,
+                    ml_score=85.0,
+                    reason_tags="flatline",
+                    metrics_json={},
+                    run_id="rr1",
+                    storage_path="",
+                )
+            )
+            seed.add(
+                MeterFeatureSnapshot(
+                    run_id="rr1",
+                    meter_id="INT-RB-01",
+                    detected_mode="interval_3phase",
+                    features_json={
+                        "zero_load_ratio": 0.7,
+                        "max_step_spike": 9.0,
+                        "mean_neutral_imbalance": 4.0,
+                        "max_phase_spread": 13.0,
+                        "recurring_flatline_hours": 20.0,
+                        "step_spike_count": 7,
+                    },
+                )
+            )
+            seed.commit()
+            seed.close()
+
+            client.post("/tickets/update", json={"meter_id": "INT-RB-01", "feedback_label": "Booked as Theft"})
+            ret = client.post("/model/retrain")
+            assert ret.status_code == 200
+            ver = ret.json()["model_version"]
+            assert get_interval_model_info()["model_version"] == ver
+
+            # History includes base v1 and retrained v1.1
+            hist = client.get("/model/history")
+            assert hist.status_code == 200
+            versions = [h["version"] for h in hist.json()["history"]]
+            assert ver in versions
+            assert "base_interval_v1" in versions
+
+            # Roll back to base v1
+            rb1 = client.post(
+                "/model/rollback",
+                json={"model_mode": "interval_3phase", "version": "base_interval_v1"},
+            )
+            assert rb1.status_code == 200
+            assert get_interval_model_info()["model_version"] is None
+
+            db = TestingSession()
+            assert db.query(ModelArtifact).filter(ModelArtifact.version == ver).first().is_active is False
+            db.close()
+
+            # Roll forward back to v1.1
+            rb2 = client.post(
+                "/model/rollback",
+                json={"model_mode": "interval_3phase", "version": ver},
+            )
+            assert rb2.status_code == 200
+            assert get_interval_model_info()["model_version"] == ver
+
+            # Unknown version returns 404
+            rb404 = client.post(
+                "/model/rollback",
+                json={"model_mode": "interval_3phase", "version": "does_not_exist"},
+            )
+            assert rb404.status_code == 404
+        finally:
+            app.dependency_overrides.clear()
+            clear_interval_model()
+            test_engine.dispose()
+
+    def test_unmatched_feedback_diagnostics_no_snapshot(self, tmp_path, monkeypatch):
+        from backend.db import ConsumerRisk
+
+        client, TestingSession, app, test_engine, _ = self._make_isolated_env(tmp_path, monkeypatch)
+        try:
+            seed = TestingSession()
+            seed.add(
+                ConsumerRisk(
+                    meter_id="MTR-NO-SNAP",
+                    detected_mode="daily_energy",
+                    risk_score=90.0,
+                    risk_level="High",
+                    rule_score=90.0,
+                    ml_score=90.0,
+                    reason_tags="zero streak",
+                    metrics_json={},
+                    run_id="old_run",
+                    storage_path="",
+                )
+            )
+            seed.commit()
+            seed.close()
+
+            client.post("/tickets/update", json={"meter_id": "MTR-NO-SNAP", "feedback_label": "Booked as Theft"})
+            st_resp = client.get("/model/feedback-status")
+            assert st_resp.status_code == 200
+            unmatched = st_resp.json()["unmatched_feedback_meters"]
+            assert any(u["meter_id"] == "MTR-NO-SNAP" and u["reason"] == "no_snapshot" for u in unmatched)
+        finally:
+            app.dependency_overrides.clear()
+            test_engine.dispose()
+
+    def test_api_key_auth_and_live_storage_label(self, tmp_path, monkeypatch):
+        client, TestingSession, app, test_engine, _ = self._make_isolated_env(tmp_path, monkeypatch)
+        monkeypatch.setenv("METERMIND_API_KEY", "super-secret-key")
+        try:
+            # GET /health stays 200 and reports live backblaze_b2 label
+            h = client.get("/health")
+            assert h.status_code == 200
+            assert h.json()["storage_mode"] == "backblaze_b2"
+
+            # Mutating endpoints return 401 without key or with wrong key
+            assert client.post("/model/retrain").status_code == 401
+            assert client.post("/model/retrain", headers={"X-API-Key": "wrong"}).status_code == 401
+            assert client.post("/tickets/update", json={"meter_id": "X"}).status_code == 401
+            assert client.post(
+                "/model/rollback", json={"model_mode": "daily_energy", "version": "supervised_v1"}
+            ).status_code == 401
+            assert client.delete("/ingestion/profiles/1").status_code == 401
+
+            # Valid key passes auth (reaches route logic -> 400/404 instead of 401)
+            ok_resp = client.post("/model/retrain", headers={"X-API-Key": "super-secret-key"})
+            assert ok_resp.status_code == 400
+            ok_del = client.delete("/ingestion/profiles/999", headers={"X-API-Key": "super-secret-key"})
+            assert ok_del.status_code == 404
+        finally:
+            app.dependency_overrides.clear()
+            test_engine.dispose()

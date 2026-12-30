@@ -40,6 +40,14 @@ class Settings(BaseSettings):
         )
 
     @property
+    def storage_backend_label(self) -> str:
+        if not self.use_cloud_storage:
+            return "local_disk"
+        if "backblazeb2.com" in self.r2_endpoint_url.lower():
+            return "backblaze_b2"
+        return "cloudflare_r2"
+
+    @property
     def effective_database_url(self) -> str:
         if self.use_cloud_db:
             url = self.database_url.strip()

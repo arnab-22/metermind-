@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import hmac
 import json
+import logging
 import math
+import os
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, UploadFile
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
@@ -32,16 +35,46 @@ from backend.db import (
     MappingProfile,
     MeterFeatureSnapshot,
     MeterTicketFeedback,
+    SessionLocal,
     get_db,
     init_db,
 )
-from backend.retrain import get_feedback_status, retrain_available_models
+from backend.retrain import (
+    get_feedback_status,
+    get_model_history,
+    restore_active_models_from_db,
+    retrain_available_models,
+    rollback_model,
+)
 from backend.storage import read_meter_timeseries, save_parquet
+
+logger = logging.getLogger(__name__)
+
+
+def _configured_api_key() -> str:
+    return os.getenv("METERMIND_API_KEY", "").strip()
+
+
+def require_api_key(x_api_key: str | None = Header(default=None, alias="X-API-Key")) -> None:
+    expected = _configured_api_key()
+    if not expected:
+        return
+    if not x_api_key or not hmac.compare_digest(x_api_key.strip(), expected):
+        raise HTTPException(status_code=401, detail="Invalid or missing X-API-Key header.")
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     init_db()
+    if not _configured_api_key():
+        logger.warning("METERMIND_API_KEY is not set; mutating endpoints are unauthenticated.")
+    db = SessionLocal()
+    try:
+        restore_active_models_from_db(db)
+    except Exception as exc:
+        logger.warning("Startup model restore skipped due to error: %s", exc)
+    finally:
+        db.close()
     yield
 
 
@@ -98,11 +131,11 @@ def health_check():
         "service": "metermind-api",
         "model_version": get_model_version(),
         "db_mode": "cloud_postgres" if settings.use_cloud_db else "local_sqlite",
-        "storage_mode": "cloudflare_r2" if settings.use_cloud_storage else "local_parquet",
+        "storage_mode": settings.storage_backend_label,
     }
 
 
-@app.post("/analyze")
+@app.post("/analyze", dependencies=[Depends(require_api_key)])
 async def analyze_file(
     file: UploadFile = File(...),
     column_mapping: str | None = Form(default=None),
@@ -390,7 +423,7 @@ async def analyze_file(
             "avg_risk_score": avg_risk,
             "clean_rows": int(meta.get("clean_rows", clean_df.height)),
             "dropped_rows": int(meta.get("dropped_rows", 0)),
-            "storage_mode": "cloudflare_r2" if settings.use_cloud_storage else "local_parquet",
+            "storage_mode": settings.storage_backend_label,
         },
         "consumers": consumers_payload,
     }
@@ -588,7 +621,7 @@ def list_tickets(
     }
 
 
-@app.post("/tickets/update")
+@app.post("/tickets/update", dependencies=[Depends(require_api_key)])
 def update_ticket(payload: TicketUpdateRequest, db: Session = Depends(get_db)):
     """Raise a ticket, update inspection status, or log field feedback for a meter."""
     if payload.inspection_status is not None and payload.inspection_status not in VALID_INSPECTION_STATUSES:
@@ -661,7 +694,7 @@ def model_feedback_status(db: Session = Depends(get_db)):
     return get_feedback_status(db)
 
 
-@app.post("/model/retrain")
+@app.post("/model/retrain", dependencies=[Depends(require_api_key)])
 def trigger_model_retrain(db: Session = Depends(get_db)):
     """Retrain daily_energy and/or interval_3phase models with verified feedback and hot-reload."""
     try:
@@ -672,6 +705,30 @@ def trigger_model_retrain(db: Session = Depends(get_db)):
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Model retraining failed: {exc}") from exc
+
+
+class ModelRollbackRequest(BaseModel):
+    model_mode: str = Field(..., description="'daily_energy' or 'interval_3phase'")
+    version: str = Field(..., min_length=1, max_length=64)
+
+
+@app.get("/model/history")
+def model_history(db: Session = Depends(get_db)):
+    """Return saved model version history across daily_energy and interval_3phase."""
+    return get_model_history(db)
+
+
+@app.post("/model/rollback", dependencies=[Depends(require_api_key)])
+def trigger_model_rollback(payload: ModelRollbackRequest, db: Session = Depends(get_db)):
+    """Roll back active model for a mode to base v1 or a stored version."""
+    try:
+        return rollback_model(db, payload.model_mode, payload.version)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Model rollback failed: {exc}") from exc
 
 
 @app.get("/ingestion/profiles")
@@ -694,7 +751,7 @@ def list_mapping_profiles(db: Session = Depends(get_db)):
     }
 
 
-@app.delete("/ingestion/profiles/{profile_id}")
+@app.delete("/ingestion/profiles/{profile_id}", dependencies=[Depends(require_api_key)])
 def delete_mapping_profile(profile_id: int, db: Session = Depends(get_db)):
     """Delete a saved column mapping profile."""
     prof = db.query(MappingProfile).filter(MappingProfile.id == profile_id).first()

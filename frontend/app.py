@@ -27,6 +27,30 @@ def _resolve_backend_url() -> str:
 
 BACKEND_URL = _resolve_backend_url()
 
+
+def _resolve_api_key() -> str:
+    try:
+        secret_key = st.secrets.get("METERMIND_API_KEY")
+        if secret_key:
+            return str(secret_key).strip()
+    except Exception:
+        pass
+    return os.getenv("METERMIND_API_KEY", "").strip()
+
+
+def _auth_headers() -> dict[str, str]:
+    key = _resolve_api_key()
+    return {"X-API-Key": key} if key else {}
+
+
+def _format_http_error(resp: requests.Response) -> str:
+    if resp.status_code == 401:
+        return "Unauthorized (401): Missing or invalid API key. Check METERMIND_API_KEY in Streamlit secrets."
+    try:
+        return resp.json().get("detail", resp.text)
+    except Exception:
+        return resp.text
+
 st.set_page_config(
     page_title="MeterMind — Revenue Protection System",
     page_icon="⚡",
@@ -221,14 +245,10 @@ st.markdown(
 # ---------------------------------------------------------------------------
 def api_get(path: str, params: dict | None = None, timeout: int = 35) -> tuple[bool, Any]:
     try:
-        resp = requests.get(f"{BACKEND_URL}{path}", params=params, timeout=timeout)
+        resp = requests.get(f"{BACKEND_URL}{path}", params=params, headers=_auth_headers(), timeout=timeout)
         if resp.ok:
             return True, resp.json()
-        try:
-            detail = resp.json().get("detail", resp.text)
-        except Exception:
-            detail = resp.text
-        return False, detail
+        return False, _format_http_error(resp)
     except requests.exceptions.Timeout:
         return False, "Backend request timed out (server may be cold-starting on Render)."
     except Exception as exc:
@@ -237,14 +257,10 @@ def api_get(path: str, params: dict | None = None, timeout: int = 35) -> tuple[b
 
 def api_post_json(path: str, payload: dict[str, Any], timeout: int = 30) -> tuple[bool, Any]:
     try:
-        resp = requests.post(f"{BACKEND_URL}{path}", json=payload, timeout=timeout)
+        resp = requests.post(f"{BACKEND_URL}{path}", json=payload, headers=_auth_headers(), timeout=timeout)
         if resp.ok:
             return True, resp.json()
-        try:
-            detail = resp.json().get("detail", resp.text)
-        except Exception:
-            detail = resp.text
-        return False, detail
+        return False, _format_http_error(resp)
     except Exception as exc:
         return False, f"Request failed ({BACKEND_URL}): {exc}"
 
@@ -261,29 +277,26 @@ def api_upload(
         if column_mapping is not None:
             data["column_mapping"] = json.dumps(column_mapping)
             data["save_profile"] = "true" if save_profile else "false"
-        resp = requests.post(f"{BACKEND_URL}/analyze", files=files, data=data, timeout=180)
+        resp = requests.post(
+            f"{BACKEND_URL}/analyze",
+            files=files,
+            data=data,
+            headers=_auth_headers(),
+            timeout=180,
+        )
         if resp.ok:
             return True, resp.json()
-        try:
-            payload = resp.json()
-            detail = payload.get("detail", resp.text)
-        except Exception:
-            detail = resp.text
-        return False, detail
+        return False, _format_http_error(resp)
     except Exception as exc:
         return False, f"Upload failed ({BACKEND_URL}): {exc}"
 
 
 def api_delete(path: str, timeout: int = 20) -> tuple[bool, Any]:
     try:
-        resp = requests.delete(f"{BACKEND_URL}{path}", timeout=timeout)
+        resp = requests.delete(f"{BACKEND_URL}{path}", headers=_auth_headers(), timeout=timeout)
         if resp.ok:
             return True, resp.json()
-        try:
-            detail = resp.json().get("detail", resp.text)
-        except Exception:
-            detail = resp.text
-        return False, detail
+        return False, _format_http_error(resp)
     except Exception as exc:
         return False, f"Delete failed ({BACKEND_URL}): {exc}"
 
@@ -709,8 +722,8 @@ with st.sidebar:
 
     ok_health, health_data = st.session_state["health_cache"]
     if ok_health:
-        db_mode = health_data.get("db_mode", "cloud_postgres")
-        storage_mode = health_data.get("storage_mode", "cloudflare_r2")
+        db_mode = health_data.get("db_mode", "local_sqlite")
+        storage_mode = health_data.get("storage_mode", "local_disk")
         model_ver = health_data.get("model_version", "supervised_v1")
         st.markdown(
             f"""
@@ -1228,6 +1241,67 @@ elif active_page == "Tickets & Feedback":
                         st.rerun()
                     else:
                         st.warning(f"Retraining skipped: {ret_res}")
+
+            # Unmatched feedback diagnostic hint when labeled rows lack snapshots
+            unmatched_list = m_data.get("unmatched_feedback_meters") or []
+            if (
+                int(m_data.get("total_ready_feedback", 0)) == 0
+                and int(m_data.get("total_verified_labels", 0)) > 0
+                and unmatched_list
+            ):
+                sample_ids = ", ".join(f"{u['meter_id']} ({u['reason']})" for u in unmatched_list[:3])
+                st.warning(
+                    f"Labeled feedback exists but cannot be matched to saved feature snapshots yet: "
+                    f"{sample_ids}. Re-upload the source file to capture snapshots for retraining."
+                )
+
+            with st.expander("Model Version History & Rollback", expanded=False):
+                ok_mh, mh_data = api_get("/model/history")
+                hist_items = mh_data.get("history", []) if ok_mh else []
+                if not hist_items:
+                    st.caption("No model history entries found.")
+                else:
+                    for entry in hist_items:
+                        hc1, hc2, hc3, hc4 = st.columns([2.2, 1.3, 2.0, 1.1])
+                        is_act = bool(entry.get("is_active"))
+                        badge_html = (
+                            '<span class="mm-badge mm-badge-low">Active</span>'
+                            if is_act
+                            else '<span class="mm-badge mm-badge-mode">Inactive</span>'
+                        )
+                        metrics_e = entry.get("metrics") or {}
+                        acc_str = f"Acc: {metrics_e['accuracy']}" if "accuracy" in metrics_e else metrics_e.get("note", "—")
+                        with hc1:
+                            st.markdown(
+                                f"**{entry['version']}** · `{entry['model_mode']}` {badge_html}",
+                                unsafe_allow_html=True,
+                            )
+                        with hc2:
+                            st.caption(f"{entry.get('storage_backend', '—')}")
+                        with hc3:
+                            ts_str = (entry.get("created_at") or "")[:19].replace("T", " ")
+                            st.caption(f"{acc_str} · {ts_str}")
+                        with hc4:
+                            if not is_act:
+                                if st.button(
+                                    "Rollback",
+                                    key=f"rb_{entry['model_mode']}_{entry['version']}",
+                                    use_container_width=True,
+                                ):
+                                    with st.spinner(f"Rolling back {entry['model_mode']} to {entry['version']}…"):
+                                        ok_rb, rb_res = api_post_json(
+                                            "/model/rollback",
+                                            {
+                                                "model_mode": entry["model_mode"],
+                                                "version": entry["version"],
+                                            },
+                                        )
+                                    if ok_rb:
+                                        st.success(f"Rolled back **{entry['model_mode']}** to **{entry['version']}**.")
+                                        st.session_state["health_cache"] = api_get("/health", timeout=20)
+                                        st.rerun()
+                                    else:
+                                        st.error(str(rb_res))
 
     if not ok_t:
         st.error(f"Failed to load tickets: {t_data}")

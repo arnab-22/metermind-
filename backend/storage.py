@@ -73,3 +73,55 @@ def read_meter_timeseries(storage_path: str, meter_id: str) -> pl.DataFrame:
         .sort("timestamp")
         .collect()
     )
+
+
+def _s3_client():
+    import boto3
+
+    opts = _r2_storage_options()
+    return boto3.client(
+        "s3",
+        endpoint_url=opts["aws_endpoint_url"],
+        aws_access_key_id=opts["aws_access_key_id"],
+        aws_secret_access_key=opts["aws_secret_access_key"],
+        region_name=opts["aws_region"],
+    )
+
+
+def upload_model_bytes(storage_key: str, data: bytes) -> tuple[str, str]:
+    """Upload serialized model bytes to S3/Backblaze B2 when configured.
+
+    Returns (storage_backend, storage_key_or_uri).
+    Raises RuntimeError if cloud storage is configured and the upload fails.
+    """
+    if not settings.use_cloud_storage:
+        return "local_disk", storage_key
+
+    bucket = settings.r2_bucket_name.strip()
+    try:
+        client = _s3_client()
+        client.put_object(Bucket=bucket, Key=storage_key, Body=data)
+    except Exception as exc:
+        raise RuntimeError(
+            f"Failed to upload model artifact '{storage_key}' to {settings.storage_backend_label}: {exc}"
+        ) from exc
+    return settings.storage_backend_label, storage_key
+
+
+def download_model_bytes(storage_key: str, storage_backend: str) -> bytes:
+    """Download serialized model bytes from S3/Backblaze B2 or local disk."""
+    if storage_backend in {"backblaze_b2", "cloudflare_r2"}:
+        bucket = settings.r2_bucket_name.strip()
+        try:
+            client = _s3_client()
+            resp = client.get_object(Bucket=bucket, Key=storage_key)
+            return resp["Body"].read()
+        except Exception as exc:
+            raise RuntimeError(
+                f"Failed to download model artifact '{storage_key}' from {storage_backend}: {exc}"
+            ) from exc
+
+    path = Path(storage_key)
+    if not path.exists():
+        raise FileNotFoundError(f"Local model artifact not found: {storage_key}")
+    return path.read_bytes()

@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 
 from sqlalchemy import (
+    Boolean,
     Column,
     DateTime,
     Float,
@@ -12,6 +13,7 @@ from sqlalchemy import (
     JSON,
     String,
     Text,
+    UniqueConstraint,
     create_engine,
     event,
 )
@@ -105,6 +107,23 @@ class MappingProfile(Base):
     mapping_json = Column(Text, nullable=False, default="{}")
     created_at = Column(DateTime, nullable=False, default=lambda: datetime.now(timezone.utc))
     updated_at = Column(DateTime, nullable=False, default=lambda: datetime.now(timezone.utc))
+
+
+class ModelArtifact(Base):
+    __tablename__ = "model_artifacts"
+    __table_args__ = (
+        UniqueConstraint("model_mode", "version", name="uq_model_artifact_mode_version"),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    model_mode = Column(String(32), nullable=False, index=True)
+    version = Column(String(64), nullable=False, index=True)
+    storage_backend = Column(String(32), nullable=False)
+    storage_key = Column(String(512), nullable=False)
+    sha256 = Column(String(64), nullable=False)
+    is_active = Column(Boolean, nullable=False, default=False, index=True)
+    metrics_json = Column(Text, nullable=True)
+    created_at = Column(DateTime, nullable=False, default=lambda: datetime.now(timezone.utc))
 
 
 _connect_args = {}
