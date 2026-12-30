@@ -433,11 +433,39 @@ def _apply_adaptive_plotly_theme(fig: go.Figure, height: int) -> go.Figure:
     return fig
 
 
+_VOLTAGE_CANDIDATES = ("Vavg", "avg_voltage", "voltage", "v_avg")
+_PHASE_CURR_CANDIDATES = ("Iavg", "avg_phase_current", "phase_current", "load_current", "i_avg")
+_NEUTRAL_CURR_CANDIDATES = ("Avg_NeuCurr", "avg_neutral_current", "neutral_current", "neut_curr", "i_n")
+
+
+def _resolve_series(df: pd.DataFrame, candidates: tuple[str, ...]) -> pd.Series | None:
+    lower_cols = {c.lower(): c for c in df.columns}
+    for cand in candidates:
+        col = lower_cols.get(cand.lower())
+        if col is not None and df[col].notna().any():
+            return pd.to_numeric(df[col], errors="coerce")
+    return None
+
+
+def _has_electrical_columns(ts_records: list[dict[str, Any]]) -> bool:
+    if not ts_records:
+        return False
+    df = pd.DataFrame(ts_records)
+    return any(
+        _resolve_series(df, cands) is not None
+        for cands in (_VOLTAGE_CANDIDATES, _PHASE_CURR_CANDIDATES, _NEUTRAL_CURR_CANDIDATES)
+    )
+
+
 def build_interval_chart(ts_records: list[dict[str, Any]], timescale: str) -> go.Figure:
-    """3 synchronized stacked panels: Voltage vs Time, Load Current vs Time, Neutral Current vs Time."""
+    """3 synchronized stacked panels: Voltage vs Time, Avg Phase Current vs Time, Avg Neutral Current vs Time."""
     df = pd.DataFrame(ts_records)
     df["timestamp"] = pd.to_datetime(df["timestamp"])
     df = _filter_by_timescale(df.sort_values("timestamp"), timescale)
+
+    v_series = _resolve_series(df, _VOLTAGE_CANDIDATES)
+    i_series = _resolve_series(df, _PHASE_CURR_CANDIDATES)
+    n_series = _resolve_series(df, _NEUTRAL_CURR_CANDIDATES)
 
     fig = make_subplots(
         rows=3,
@@ -445,48 +473,51 @@ def build_interval_chart(ts_records: list[dict[str, Any]], timescale: str) -> go
         shared_xaxes=True,
         vertical_spacing=0.08,
         subplot_titles=(
-            "Voltage vs Time (Vavg)",
-            "Load Current vs Time (Iavg)",
-            "Neutral Current vs Time (Avg_NeuCurr)",
+            "Voltage vs Time",
+            "Avg Phase Current vs Time",
+            "Avg Neutral Current vs Time",
         ),
     )
 
-    fig.add_trace(
-        go.Scatter(
-            x=df["timestamp"],
-            y=df.get("Vavg"),
-            mode="lines",
-            name="Voltage (Vavg)",
-            line=dict(color="#D4AF37", width=1.9),
-            hovertemplate="%{x}<br>Vavg: %{y:.2f} V<extra></extra>",
-        ),
-        row=1,
-        col=1,
-    )
-    fig.add_trace(
-        go.Scatter(
-            x=df["timestamp"],
-            y=df.get("Iavg"),
-            mode="lines",
-            name="Load Current (Iavg)",
-            line=dict(color="#22C55E", width=1.9),
-            hovertemplate="%{x}<br>Iavg: %{y:.3f} A<extra></extra>",
-        ),
-        row=2,
-        col=1,
-    )
-    fig.add_trace(
-        go.Scatter(
-            x=df["timestamp"],
-            y=df.get("Avg_NeuCurr"),
-            mode="lines",
-            name="Neutral Current (Avg_NeuCurr)",
-            line=dict(color="#3B82F6", width=1.9),
-            hovertemplate="%{x}<br>Neutral: %{y:.3f} A<extra></extra>",
-        ),
-        row=3,
-        col=1,
-    )
+    if v_series is not None:
+        fig.add_trace(
+            go.Scatter(
+                x=df["timestamp"],
+                y=v_series,
+                mode="lines",
+                name="Voltage",
+                line=dict(color="#D4AF37", width=1.9),
+                hovertemplate="%{x}<br>Voltage: %{y:.2f} V<extra></extra>",
+            ),
+            row=1,
+            col=1,
+        )
+    if i_series is not None:
+        fig.add_trace(
+            go.Scatter(
+                x=df["timestamp"],
+                y=i_series,
+                mode="lines",
+                name="Avg Phase Current",
+                line=dict(color="#22C55E", width=1.9),
+                hovertemplate="%{x}<br>Avg Phase Current: %{y:.3f} A<extra></extra>",
+            ),
+            row=2,
+            col=1,
+        )
+    if n_series is not None:
+        fig.add_trace(
+            go.Scatter(
+                x=df["timestamp"],
+                y=n_series,
+                mode="lines",
+                name="Avg Neutral Current",
+                line=dict(color="#3B82F6", width=1.9),
+                hovertemplate="%{x}<br>Avg Neutral Current: %{y:.3f} A<extra></extra>",
+            ),
+            row=3,
+            col=1,
+        )
 
     for x0, x1 in _merge_flagged_bands(df, "timestamp", "is_anomaly"):
         for r in (1, 2, 3):
@@ -878,9 +909,13 @@ elif active_page == "Analysis":
 
         if ok_ts and ts_data.get("timeseries"):
             active_scale = st.session_state["timescale"]
-            if mode == "interval_3phase":
+            if _has_electrical_columns(ts_data["timeseries"]):
                 fig = build_interval_chart(ts_data["timeseries"], active_scale)
             else:
+                st.info(
+                    "Voltage and current columns were not present in the source file — "
+                    "displaying Daily Energy (kWh/kVAh) and Power Factor instead."
+                )
                 fig = build_daily_chart(ts_data["timeseries"], active_scale)
             st.plotly_chart(fig, use_container_width=True)
         else:

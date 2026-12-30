@@ -224,15 +224,19 @@ def standardize_interval_3phase(df: pl.DataFrame) -> tuple[pl.DataFrame, dict]:
             f"Found: {df.columns}"
         )
 
-    ir_col = _find_col(lower_map, "ir")
-    iy_col = _find_col(lower_map, "iy")
-    ib_col = _find_col(lower_map, "ib")
-    vrn_col = _find_col(lower_map, "vrn")
-    vyn_col = _find_col(lower_map, "vyn")
-    vbn_col = _find_col(lower_map, "vbn")
-    iavg_col = _find_col(lower_map, "iavg")
-    vavg_col = _find_col(lower_map, "vavg")
-    neu_col = _find_col(lower_map, "avg_neucurr", "neut_curr", "neutral_current", "inutp")
+    ir_col = _find_col(lower_map, "ir", "i_r")
+    iy_col = _find_col(lower_map, "iy", "i_y")
+    ib_col = _find_col(lower_map, "ib", "i_b")
+    vrn_col = _find_col(lower_map, "vrn", "v_r", "vr")
+    vyn_col = _find_col(lower_map, "vyn", "v_y", "vy")
+    vbn_col = _find_col(lower_map, "vbn", "v_b", "vb")
+    iavg_col = _find_col(
+        lower_map, "iavg", "avg_phase_current", "phase_current", "load_current", "i_avg"
+    )
+    vavg_col = _find_col(lower_map, "vavg", "avg_voltage", "voltage", "v_avg")
+    neu_col = _find_col(
+        lower_map, "avg_neucurr", "avg_neutral_current", "neutral_current", "neut_curr", "i_n", "inutp"
+    )
     kwh_col = _find_col(lower_map, "int-kwh-i", "int_kwh_i", "kwh")
     kvah_col = _find_col(lower_map, "int-kvah-i", "int_kvah_i", "kvah")
 
@@ -312,12 +316,60 @@ def standardize_daily_energy(df: pl.DataFrame) -> tuple[pl.DataFrame, dict]:
             f"Found: {df.columns}"
         )
 
-    out = df.select(
+    # Preserve any optional voltage / phase current / neutral current columns present
+    ir_col = _find_col(lower_map, "ir", "i_r")
+    iy_col = _find_col(lower_map, "iy", "i_y")
+    ib_col = _find_col(lower_map, "ib", "i_b")
+    vrn_col = _find_col(lower_map, "vrn", "v_r", "vr")
+    vyn_col = _find_col(lower_map, "vyn", "v_y", "vy")
+    vbn_col = _find_col(lower_map, "vbn", "v_b", "vb")
+    iavg_col = _find_col(
+        lower_map, "iavg", "avg_phase_current", "phase_current", "load_current", "i_avg"
+    )
+    vavg_col = _find_col(lower_map, "vavg", "avg_voltage", "voltage", "v_avg")
+    neu_col = _find_col(
+        lower_map, "avg_neucurr", "avg_neutral_current", "neutral_current", "neut_curr", "i_n", "inutp"
+    )
+    has_electrical = any(
+        c is not None for c in (ir_col, iy_col, ib_col, vrn_col, vyn_col, vbn_col, iavg_col, vavg_col, neu_col)
+    )
+
+    select_exprs = [
         pl.col(meter_col).cast(pl.Utf8, strict=False).str.strip_chars().alias("meter_id"),
         parse_timestamp_expr(time_col, df.schema[time_col]).alias("timestamp"),
         _safe_float(df, kwh_col).alias("daily_kwh"),
         _safe_float(df, kvah_col).alias("daily_kvah"),
-    )
+    ]
+    if has_electrical:
+        select_exprs.extend(
+            [
+                _safe_float(df, ir_col).alias("IR"),
+                _safe_float(df, iy_col).alias("IY"),
+                _safe_float(df, ib_col).alias("IB"),
+                _safe_float(df, vrn_col).alias("VRN"),
+                _safe_float(df, vyn_col).alias("VYN"),
+                _safe_float(df, vbn_col).alias("VBN"),
+                _safe_float(df, iavg_col).alias("Iavg"),
+                _safe_float(df, vavg_col).alias("Vavg"),
+                _safe_float(df, neu_col).alias("Avg_NeuCurr"),
+            ]
+        )
+
+    out = df.select(select_exprs)
+
+    if has_electrical:
+        if out.get_column("Iavg").is_null().all():
+            out = out.with_columns(pl.mean_horizontal(["IR", "IY", "IB"]).alias("Iavg"))
+        else:
+            out = out.with_columns(
+                pl.col("Iavg").fill_null(pl.mean_horizontal(["IR", "IY", "IB"])).alias("Iavg")
+            )
+        if out.get_column("Vavg").is_null().all():
+            out = out.with_columns(pl.mean_horizontal(["VRN", "VYN", "VBN"]).alias("Vavg"))
+        else:
+            out = out.with_columns(
+                pl.col("Vavg").fill_null(pl.mean_horizontal(["VRN", "VYN", "VBN"])).alias("Vavg")
+            )
 
     raw_rows = out.height
     null_kwh_rows = int(out.get_column("daily_kwh").is_null().sum())
