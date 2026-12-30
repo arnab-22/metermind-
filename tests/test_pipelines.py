@@ -1307,3 +1307,96 @@ class TestProductionDurability:
         finally:
             app.dependency_overrides.clear()
             test_engine.dispose()
+
+
+class TestLowRamExcelIngestion:
+    def test_multisheet_banner_rows_calamine(self, tmp_path):
+        import openpyxl
+        from backend.core.ingestion import run_smart_ingestion
+
+        wb = openpyxl.Workbook()
+        ws_decoy = wb.active
+        ws_decoy.title = "Instructions"
+        ws_decoy.append(["MeterMind Export Guide — Do Not Modify"])
+        ws_decoy.append(["Please refer to the next tab for interval consumption data."])
+
+        ws = wb.create_sheet("MeterData")
+        ws.append(["Utility Report Title"])
+        ws.append(["Generated: 2026-12-30"])
+        ws.append([""])
+        ws.append(["Zone: North Feeder"])
+        ws.append(["meter_id", "timestamp", "Vavg", "Iavg", "Int-kWh-I"])
+        ws.append(["10001", "2026-12-01 00:00:00", 230.5, 2.1, 0.25])
+        ws.append(["10001", "2026-12-01 00:15:00", 231.0, 2.2, 0.26])
+
+        xlsx_path = tmp_path / "multisheet_banner.xlsx"
+        wb.save(xlsx_path)
+        wb.close()
+
+        res = run_smart_ingestion(xlsx_path)
+        assert res["status"] == "accept"
+        assert res["ingestion_report"]["excel_engine_used"] == "calamine"
+        assert res["df"].height == 2
+        assert res["df"]["meter_id"][0] == "10001"
+
+    def test_mixed_type_meter_id_row_200_plus(self, tmp_path):
+        import openpyxl
+        from backend.core.ingestion import run_smart_ingestion
+
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.append(["MeterNo", "End_time", "Cons_CkWh", "Cons_CkVAh"])
+        for i in range(215):
+            mid = 100000 + i if i < 205 else f"TWSU{i}"
+            day = (i % 28) + 1
+            ws.append([mid, f"2026-12-{day:02d}", 10.5, 11.0])
+
+        xlsx_path = tmp_path / "mixed_ids.xlsx"
+        wb.save(xlsx_path)
+        wb.close()
+
+        res = run_smart_ingestion(xlsx_path)
+        assert res["status"] == "accept"
+        assert res["df"].height == 215
+        assert "TWSU210" in res["df"]["meter_id"].to_list()
+
+    def test_fastexcel_failure_falls_back_to_openpyxl(self, tmp_path, monkeypatch):
+        import fastexcel
+        import openpyxl
+        from backend.core.ingestion import run_smart_ingestion
+
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.append(["meter_id", "timestamp", "Vavg", "Iavg", "Int-kWh-I"])
+        ws.append(["FB1", "2026-12-01 00:00:00", 230.0, 3.0, 0.3])
+        ws.append(["FB1", "2026-12-01 00:15:00", 230.5, 3.1, 0.32])
+        xlsx_path = tmp_path / "fallback.xlsx"
+        wb.save(xlsx_path)
+        wb.close()
+
+        def _boom(_path):
+            raise RuntimeError("simulated calamine failure")
+
+        monkeypatch.setattr(fastexcel, "read_excel", _boom)
+        res = run_smart_ingestion(xlsx_path)
+        assert res["status"] == "accept"
+        assert res["ingestion_report"]["excel_engine_used"] == "openpyxl_fallback"
+        assert res["df"].height == 2
+        assert res["df"]["meter_id"][0] == "FB1"
+
+    def test_upload_exceeding_max_mb_returns_413_no_temp_leak(self, tmp_path, monkeypatch):
+        import tempfile
+        from fastapi.testclient import TestClient
+        from backend.main import app
+
+        monkeypatch.setenv("METERMIND_MAX_UPLOAD_MB", "0.001")  # ~1 KB cap
+        before = set(Path(tempfile.gettempdir()).glob("*.csv"))
+
+        client = TestClient(app)
+        big_csv = b"meter_id,timestamp,daily_kwh\n" + (b"M1,2026-12-01,10.0\n" * 200)
+        r = client.post("/analyze", files={"file": ("big.csv", big_csv, "text/csv")})
+        assert r.status_code == 413
+        assert "upload limit" in r.json()["detail"].lower()
+
+        after = set(Path(tempfile.gettempdir()).glob("*.csv"))
+        assert after - before == set()

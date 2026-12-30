@@ -24,6 +24,10 @@ class Settings(BaseSettings):
     local_parquet_dir: Path = Path("data/parquet")
     local_db_path: Path = Path("data/metermind.db")
 
+    max_upload_mb: int = 25
+    max_excel_sheets_peek: int = 10
+    excel_preview_rows: int = 50
+
     cors_origins: list[str] = ["*"]
 
     @property

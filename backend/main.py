@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import gc
 import hmac
 import json
 import logging
 import math
 import os
+import tempfile
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -93,7 +95,19 @@ app = FastAPI(
 )
 
 ALLOWED_EXTENSIONS = {".xlsx", ".xls", ".csv"}
-MAX_UPLOAD_BYTES = 25 * 1024 * 1024  # 25 MB
+UPLOAD_CHUNK_BYTES = 1024 * 1024  # 1 MB
+
+
+def _max_upload_bytes() -> int:
+    raw = os.getenv("METERMIND_MAX_UPLOAD_MB", "").strip()
+    if raw:
+        try:
+            mb = float(raw)
+            if mb > 0:
+                return int(mb * 1024 * 1024)
+        except ValueError:
+            pass
+    return int(settings.max_upload_mb * 1024 * 1024)
 
 app.add_middleware(
     CORSMiddleware,
@@ -165,78 +179,100 @@ async def analyze_file(
             detail=f"Unsupported file extension '{ext}'. Allowed: {', '.join(sorted(ALLOWED_EXTENSIONS))}.",
         )
 
-    raw_bytes = await file.read(MAX_UPLOAD_BYTES + 1)
-    if not raw_bytes:
-        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
-    if len(raw_bytes) > MAX_UPLOAD_BYTES:
-        raise HTTPException(
-            status_code=413,
-            detail=f"Uploaded file exceeds maximum allowed size of {MAX_UPLOAD_BYTES // (1024 * 1024)} MB.",
-        )
+    max_bytes = _max_upload_bytes()
+    max_mb_label = max_bytes / (1024 * 1024)
+    tmp_path: Path | None = None
+    total_written = 0
 
-    override_map: dict[str, str] | None = None
-    if column_mapping:
+    try:
+        with tempfile.NamedTemporaryFile(delete=False, suffix=ext) as tmp_file:
+            tmp_path = Path(tmp_file.name)
+            while True:
+                chunk = await file.read(UPLOAD_CHUNK_BYTES)
+                if not chunk:
+                    break
+                total_written += len(chunk)
+                if total_written > max_bytes:
+                    tmp_file.close()
+                    tmp_path.unlink(missing_ok=True)
+                    tmp_path = None
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"File exceeds the {max_mb_label:g} MB upload limit.",
+                    )
+                tmp_file.write(chunk)
+
+        if total_written == 0:
+            raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+
+        override_map: dict[str, str] | None = None
+        if column_mapping:
+            try:
+                parsed = json.loads(column_mapping)
+                if not isinstance(parsed, dict):
+                    raise ValueError("column_mapping must be a JSON object.")
+                override_map = {str(k): str(v) for k, v in parsed.items() if v}
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail=f"Invalid column_mapping JSON: {exc}") from exc
+
+        # Look up saved vendor mapping profile by SHA-256 header signature
+        saved_map: dict[str, str] | None = None
         try:
-            parsed = json.loads(column_mapping)
-            if not isinstance(parsed, dict):
-                raise ValueError("column_mapping must be a JSON object.")
-            override_map = {str(k): str(v) for k, v in parsed.items() if v}
-        except Exception as exc:
-            raise HTTPException(status_code=400, detail=f"Invalid column_mapping JSON: {exc}") from exc
+            preview_df = load_dataframe(tmp_path, filename=filename)
+            file_headers = set(preview_df.columns)
+            header_sig = compute_header_signature(list(preview_df.columns))
+            del preview_df
 
-    # Look up saved vendor mapping profile by SHA-256 header signature
-    saved_map: dict[str, str] | None = None
-    try:
-        preview_df = load_dataframe(raw_bytes, filename=filename)
-        file_headers = set(preview_df.columns)
-        header_sig = compute_header_signature(list(preview_df.columns))
+            # Validate explicit user-submitted column_mapping before running ingestion or saving
+            if override_map is not None:
+                missing_req = [req for req in ("meter_id", "timestamp") if req not in override_map]
+                if missing_req:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"column_mapping is missing required field(s): {', '.join(missing_req)}.",
+                    )
+                unknown_raw = [raw for raw in override_map.values() if raw not in file_headers]
+                if unknown_raw:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"column_mapping references column(s) not found in file: {', '.join(unknown_raw)}.",
+                    )
+                seen_targets: set[str] = set()
+                dup_targets: list[str] = []
+                for raw in override_map.values():
+                    if raw in seen_targets:
+                        dup_targets.append(raw)
+                    seen_targets.add(raw)
+                if dup_targets:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"column_mapping maps raw column(s) to multiple canonical fields: {', '.join(dup_targets)}.",
+                    )
 
-        # Validate explicit user-submitted column_mapping before running ingestion or saving
-        if override_map is not None:
-            missing_req = [req for req in ("meter_id", "timestamp") if req not in override_map]
-            if missing_req:
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"column_mapping is missing required field(s): {', '.join(missing_req)}.",
+            if override_map is None:
+                prof = (
+                    db.query(MappingProfile)
+                    .filter(MappingProfile.header_signature == header_sig)
+                    .first()
                 )
-            unknown_raw = [raw for raw in override_map.values() if raw not in file_headers]
-            if unknown_raw:
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"column_mapping references column(s) not found in file: {', '.join(unknown_raw)}.",
-                )
-            seen_targets: set[str] = set()
-            dup_targets: list[str] = []
-            for raw in override_map.values():
-                if raw in seen_targets:
-                    dup_targets.append(raw)
-                seen_targets.add(raw)
-            if dup_targets:
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"column_mapping maps raw column(s) to multiple canonical fields: {', '.join(dup_targets)}.",
-                )
+                if prof and prof.mapping_json:
+                    saved_map = json.loads(prof.mapping_json)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-        if override_map is None:
-            prof = (
-                db.query(MappingProfile)
-                .filter(MappingProfile.header_signature == header_sig)
-                .first()
+        try:
+            ingestion = run_smart_ingestion(
+                tmp_path,
+                filename=filename,
+                saved_mapping=saved_map,
+                override_mapping=override_map,
             )
-            if prof and prof.mapping_json:
-                saved_map = json.loads(prof.mapping_json)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-    try:
-        ingestion = run_smart_ingestion(
-            raw_bytes,
-            filename=filename,
-            saved_mapping=saved_map,
-            override_mapping=override_map,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+            gc.collect()
 
     ingestion_report = ingestion["ingestion_report"]
     if ingestion["status"] == "reject":
@@ -394,6 +430,8 @@ async def analyze_file(
             }
         )
 
+    clean_rows_count = int(meta.get("clean_rows", clean_df.height))
+    dropped_rows_count = int(meta.get("dropped_rows", 0))
     run_record = AnalysisRun(
         run_id=run_id,
         filename=filename,
@@ -402,8 +440,8 @@ async def analyze_file(
         high_risk_count=high_cnt,
         medium_risk_count=med_cnt,
         low_risk_count=low_cnt,
-        total_rows=int(meta.get("clean_rows", clean_df.height)),
-        dropped_rows=int(meta.get("dropped_rows", 0)),
+        total_rows=clean_rows_count,
+        dropped_rows=dropped_rows_count,
         storage_path=storage_path,
         created_at=now,
     )
@@ -414,6 +452,10 @@ async def analyze_file(
     except Exception as exc:
         db.rollback()
         raise HTTPException(status_code=500, detail=f"Failed to save analysis results: {exc}") from exc
+
+    # Explicitly release large DataFrames for low-RAM containers (Render 512 MB tier)
+    del clean_df, enriched_ts_df, features_df, scored_df, ingestion
+    gc.collect()
 
     avg_risk = (
         round(sum(c["risk_score"] for c in consumers_payload) / len(consumers_payload), 2)
@@ -435,8 +477,8 @@ async def analyze_file(
             "medium_risk_count": med_cnt,
             "low_risk_count": low_cnt,
             "avg_risk_score": avg_risk,
-            "clean_rows": int(meta.get("clean_rows", clean_df.height)),
-            "dropped_rows": int(meta.get("dropped_rows", 0)),
+            "clean_rows": clean_rows_count,
+            "dropped_rows": dropped_rows_count,
             "storage_mode": settings.storage_backend_label,
         },
         "consumers": consumers_payload,
