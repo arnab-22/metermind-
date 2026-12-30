@@ -34,44 +34,33 @@ st.set_page_config(
 )
 
 # ---------------------------------------------------------------------------
-# Adaptive Light & Dark Mode CSS (Follows Streamlit Theme & Browser Preference)
+# Compulsory Light Mode CSS (Matches .streamlit/config.toml)
 # ---------------------------------------------------------------------------
 st.markdown(
     """
     <style>
     :root {
-        --mm-bg: var(--background-color, #F8F9FA);
-        --mm-surface: var(--secondary-background-color, #FFFFFF);
-        --mm-text: var(--text-color, #111827);
-        --mm-muted: rgba(100, 116, 139, 0.95);
-        --mm-border: rgba(148, 163, 184, 0.28);
-        --mm-accent: #1E4E79;
-        --mm-accent-soft: rgba(30, 78, 121, 0.12);
-        --mm-high-bg: rgba(220, 38, 38, 0.14);
-        --mm-high-fg: #DC2626;
-        --mm-med-bg: rgba(217, 119, 6, 0.16);
-        --mm-med-fg: #D97706;
-        --mm-low-bg: rgba(22, 163, 74, 0.14);
-        --mm-low-fg: #16A34A;
-        --mm-model-bg: rgba(79, 70, 229, 0.14);
-        --mm-model-fg: #4F46E5;
+        --mm-bg: #f8fafc;
+        --mm-surface: #ffffff;
+        --mm-surface-alt: #f1f5f9;
+        --mm-text: #0f172a;
+        --mm-muted: #475569;
+        --mm-border: #cbd5e1;
+        --mm-accent: #1e3a8a;
+        --mm-accent-soft: #dbeafe;
+        --mm-high-bg: #fee2e2;
+        --mm-high-fg: #b91c1c;
+        --mm-med-bg: #fef3c7;
+        --mm-med-fg: #b45309;
+        --mm-low-bg: #dcfce7;
+        --mm-low-fg: #15803d;
+        --mm-model-bg: #e0e7ff;
+        --mm-model-fg: #3730a3;
     }
 
-    @media (prefers-color-scheme: dark) {
-        :root {
-            --mm-border: rgba(148, 163, 184, 0.24);
-            --mm-muted: #94A3B8;
-            --mm-accent: #60A5FA;
-            --mm-accent-soft: rgba(96, 165, 250, 0.16);
-            --mm-high-bg: rgba(248, 113, 113, 0.20);
-            --mm-high-fg: #FCA5A5;
-            --mm-med-bg: rgba(251, 191, 36, 0.20);
-            --mm-med-fg: #FCD34D;
-            --mm-low-bg: rgba(74, 222, 128, 0.18);
-            --mm-low-fg: #86EFAC;
-            --mm-model-bg: rgba(129, 140, 248, 0.20);
-            --mm-model-fg: #C7D2FE;
-        }
+    .stApp {
+        background-color: var(--mm-bg);
+        color: var(--mm-text);
     }
 
     /* Generous top padding so Streamlit toolbar never overlaps headers */
@@ -423,19 +412,20 @@ def _merge_flagged_bands(df: pd.DataFrame, ts_col: str, flag_col: str) -> list[t
 def _apply_adaptive_plotly_theme(fig: go.Figure, height: int) -> go.Figure:
     fig.update_xaxes(
         showgrid=True,
-        gridcolor="rgba(148, 163, 184, 0.18)",
-        linecolor="rgba(148, 163, 184, 0.35)",
+        gridcolor="#e2e8f0",
+        linecolor="#cbd5e1",
     )
     fig.update_yaxes(
         showgrid=True,
-        gridcolor="rgba(148, 163, 184, 0.22)",
+        gridcolor="#e2e8f0",
         zeroline=False,
-        linecolor="rgba(148, 163, 184, 0.35)",
+        linecolor="#cbd5e1",
     )
     fig.update_layout(
         height=height,
-        paper_bgcolor="rgba(0,0,0,0)",
-        plot_bgcolor="rgba(0,0,0,0)",
+        paper_bgcolor="#ffffff",
+        plot_bgcolor="#ffffff",
+        font=dict(color="#0f172a", size=12),
         margin=dict(l=55, r=20, t=46, b=36),
         hovermode="x unified",
         legend=dict(orientation="h", yanchor="bottom", y=1.04, xanchor="right", x=1.0),
