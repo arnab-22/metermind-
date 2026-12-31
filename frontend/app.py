@@ -901,7 +901,7 @@ if "active_page" not in st.session_state:
 if "selected_meter_id" not in st.session_state:
     st.session_state["selected_meter_id"] = None
 if "timescale" not in st.session_state:
-    st.session_state["timescale"] = "All"
+    st.session_state["timescale"] = "30D"
 
 # ---------------------------------------------------------------------------
 # Left Sidebar Branding & Minimal Navigation
