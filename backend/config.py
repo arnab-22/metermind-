@@ -24,6 +24,9 @@ class Settings(BaseSettings):
     local_parquet_dir: Path = Path("data/parquet")
     local_db_path: Path = Path("data/metermind.db")
 
+    min_retrain_false_positives: int = 15
+    min_retrain_theft: int = 10
+
     cors_origins: list[str] = ["*"]
 
     @property

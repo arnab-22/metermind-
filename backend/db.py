@@ -16,6 +16,7 @@ from sqlalchemy import (
     UniqueConstraint,
     create_engine,
     event,
+    text,
 )
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
 
@@ -122,6 +123,7 @@ class ModelArtifact(Base):
     storage_key = Column(String(512), nullable=False)
     sha256 = Column(String(64), nullable=False)
     is_active = Column(Boolean, nullable=False, default=False, index=True)
+    is_original = Column(Boolean, nullable=False, default=False)
     metrics_json = Column(Text, nullable=True)
     created_at = Column(DateTime, nullable=False, default=lambda: datetime.now(timezone.utc))
 
@@ -146,9 +148,30 @@ if not settings.use_cloud_db:
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
 
+def _migrate_model_artifacts_is_original(target_engine=None) -> None:
+    """Idempotently add is_original column to existing SQLite or PostgreSQL tables."""
+    eng = target_engine or engine
+    dialect = eng.dialect.name
+    with eng.begin() as conn:
+        if dialect == "sqlite":
+            cols = [row[1] for row in conn.execute(text("PRAGMA table_info(model_artifacts)")).fetchall()]
+            if "is_original" not in cols:
+                conn.execute(
+                    text("ALTER TABLE model_artifacts ADD COLUMN is_original BOOLEAN NOT NULL DEFAULT 0")
+                )
+        else:
+            conn.execute(
+                text(
+                    "ALTER TABLE model_artifacts "
+                    "ADD COLUMN IF NOT EXISTS is_original BOOLEAN NOT NULL DEFAULT FALSE"
+                )
+            )
+
+
 def init_db() -> None:
-    """Create tables if they do not exist."""
+    """Create tables if they do not exist and run idempotent column migrations."""
     Base.metadata.create_all(bind=engine)
+    _migrate_model_artifacts_is_original(engine)
 
 
 def get_db():

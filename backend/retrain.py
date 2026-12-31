@@ -1,4 +1,4 @@
-"""Closed-loop supervised model retraining engine with off-disk persistence & rollback."""
+"""Real-data-only cumulative retraining engine with asymmetric gates, retention & protected deletion."""
 
 from __future__ import annotations
 
@@ -45,19 +45,28 @@ from backend.db import (
     ModelArtifact,
     ModelTrainingRun,
 )
-from backend.storage import download_model_bytes, upload_model_bytes
+from backend.storage import (
+    delete_model_object,
+    download_model_bytes,
+    upload_model_bytes,
+)
 
 logger = logging.getLogger(__name__)
 
 MODELS_DIR = Path(__file__).resolve().parent / "models"
+# Confirmed REAL 30-meter dataset (20 OK from ok meters data.xlsx + 10 suspect from suspect meter data.xlsx)
 BASE_DAILY_SEED_PATH = MODELS_DIR / "base_training_features.json"
-BASE_INTERVAL_SEED_PATH = MODELS_DIR / "base_interval_features.json"
 
 BASE_DAILY_VERSION = "supervised_v1"
 BASE_INTERVAL_VERSION = "base_interval_v1"
+PROTECTED_ORIGINAL_VERSIONS = {
+    ("daily_energy", BASE_DAILY_VERSION),
+    ("interval_3phase", BASE_INTERVAL_VERSION),
+}
 
 FEEDBACK_LABEL_MAP = {
     "Booked as Theft": 1,
+    "Confirmed Theft": 1,
     "False Positive": 0,
 }
 
@@ -65,6 +74,19 @@ FEEDBACK_LABEL_MAP = {
 MIN_COMBINED_ACCURACY = 0.70
 MIN_COMBINED_RECALL = 0.70
 MIN_BASE_OK_ACCURACY = 0.75
+
+
+class ModelConflictError(Exception):
+    """Raised when attempting to delete a currently active model."""
+
+
+def _retrain_thresholds() -> tuple[int, int]:
+    """Return (min_false_positives, min_theft) reading env overrides dynamically."""
+    fp_raw = os.getenv("METERMIND_MIN_RETRAIN_FALSE_POSITIVES", "").strip()
+    th_raw = os.getenv("METERMIND_MIN_RETRAIN_THEFT", "").strip()
+    min_fp = int(fp_raw) if fp_raw.isdigit() else int(settings.min_retrain_false_positives)
+    min_th = int(th_raw) if th_raw.isdigit() else int(settings.min_retrain_theft)
+    return max(0, min_fp), max(0, min_th)
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -81,14 +103,15 @@ def _safe_finite_float(val: Any) -> float:
     return num if math.isfinite(num) else 0.0
 
 
-def _load_base_seed(seed_path: Path, expected_cols: list[str]) -> tuple[np.ndarray, np.ndarray]:
-    if not seed_path.exists():
-        raise FileNotFoundError(f"Base training seed not found at '{seed_path}'.")
-    data = json.loads(seed_path.read_text(encoding="utf-8"))
-    if list(data.get("feature_cols", [])) != expected_cols:
+def _load_real_daily_base() -> tuple[np.ndarray, np.ndarray]:
+    """Load confirmed real 30-meter base feature matrix for daily_energy only."""
+    if not BASE_DAILY_SEED_PATH.exists():
+        raise FileNotFoundError(f"Real daily base training dataset not found at '{BASE_DAILY_SEED_PATH}'.")
+    data = json.loads(BASE_DAILY_SEED_PATH.read_text(encoding="utf-8"))
+    if list(data.get("feature_cols", [])) != EXPECTED_FEATURE_COLS:
         raise RuntimeError(
-            f"Base seed feature mismatch in '{seed_path}': "
-            f"expected {expected_cols}, got {data.get('feature_cols')}"
+            f"Base seed feature mismatch in '{BASE_DAILY_SEED_PATH}': "
+            f"expected {EXPECTED_FEATURE_COLS}, got {data.get('feature_cols')}"
         )
     X_base = np.asarray(data["X"], dtype=float)
     y_base = np.asarray(data["y"], dtype=int)
@@ -96,18 +119,104 @@ def _load_base_seed(seed_path: Path, expected_cols: list[str]) -> tuple[np.ndarr
     return X_base, y_base
 
 
-def _collect_verified_feedback(
+def seed_original_models(db: Session) -> None:
+    """Idempotently seed bundled original baseline models with is_original=True."""
+    now = datetime.now(timezone.utc)
+
+    # Daily baseline (supervised_v1)
+    daily_orig = (
+        db.query(ModelArtifact)
+        .filter(
+            ModelArtifact.model_mode == "daily_energy",
+            ModelArtifact.version == BASE_DAILY_VERSION,
+        )
+        .first()
+    )
+    if daily_orig is None:
+        has_active_daily = (
+            db.query(ModelArtifact)
+            .filter(ModelArtifact.model_mode == "daily_energy", ModelArtifact.is_active.is_(True))
+            .first()
+            is not None
+        )
+        checksum = (
+            _sha256_bytes(MODEL_ARTIFACT_PATH.read_bytes())
+            if MODEL_ARTIFACT_PATH.exists()
+            else "0" * 64
+        )
+        db.add(
+            ModelArtifact(
+                model_mode="daily_energy",
+                version=BASE_DAILY_VERSION,
+                storage_backend="bundled",
+                storage_key=str(MODEL_ARTIFACT_PATH.resolve()),
+                sha256=checksum,
+                is_active=not has_active_daily,
+                is_original=True,
+                metrics_json=json.dumps({"note": "Bundled real-data base v1 model", "base_rows": 30}),
+                created_at=now,
+            )
+        )
+    elif not daily_orig.is_original:
+        daily_orig.is_original = True
+
+    # Interval baseline (base_interval_v1 — rules + daily rollup fallback)
+    int_orig = (
+        db.query(ModelArtifact)
+        .filter(
+            ModelArtifact.model_mode == "interval_3phase",
+            ModelArtifact.version == BASE_INTERVAL_VERSION,
+        )
+        .first()
+    )
+    if int_orig is None:
+        has_active_int = (
+            db.query(ModelArtifact)
+            .filter(ModelArtifact.model_mode == "interval_3phase", ModelArtifact.is_active.is_(True))
+            .first()
+            is not None
+        )
+        db.add(
+            ModelArtifact(
+                model_mode="interval_3phase",
+                version=BASE_INTERVAL_VERSION,
+                storage_backend="bundled",
+                storage_key="bundled:base_interval_v1",
+                sha256="0" * 64,
+                is_active=not has_active_int,
+                is_original=True,
+                metrics_json=json.dumps({"note": "Bundled rules + daily rollup fallback"}),
+                created_at=now,
+            )
+        )
+    elif not int_orig.is_original:
+        int_orig.is_original = True
+
+    try:
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+
+
+def _collect_verified_feedback_deduped(
     db: Session,
     detected_mode: str,
     expected_cols: list[str],
-) -> tuple[list[list[float]], list[int], int, int]:
-    """Join verified feedback labels with feature snapshots for a specific mode."""
+) -> tuple[list[list[float]], list[int], int, int, int]:
+    """Join verified feedback labels with snapshots, deduplicating by (meter_id, mode, run_id).
+
+    Returns (X_fb, y_fb, theft_count, fp_count, deduplicated_count).
+    """
     feedback_rows = (
         db.query(MeterTicketFeedback)
         .filter(MeterTicketFeedback.feedback_label.in_(list(FEEDBACK_LABEL_MAP.keys())))
+        .order_by(desc(MeterTicketFeedback.updated_at), desc(MeterTicketFeedback.id))
         .all()
     )
 
+    seen_keys: set[tuple[str, str, str]] = set()
+    deduplicated_count = 0
     X_fb: list[list[float]] = []
     y_fb: list[int] = []
     theft_count = 0
@@ -145,6 +254,12 @@ def _collect_verified_feedback(
         if not all(col in feats for col in expected_cols):
             continue
 
+        dedup_key = (str(row.meter_id), detected_mode, str(snap.run_id or row.run_id or ""))
+        if dedup_key in seen_keys:
+            deduplicated_count += 1
+            continue
+        seen_keys.add(dedup_key)
+
         vec = [_safe_finite_float(feats.get(col)) for col in expected_cols]
         X_fb.append(vec)
         y_fb.append(label)
@@ -153,7 +268,7 @@ def _collect_verified_feedback(
         else:
             fp_count += 1
 
-    return X_fb, y_fb, theft_count, fp_count
+    return X_fb, y_fb, theft_count, fp_count, deduplicated_count
 
 
 def _diagnose_unmatched_feedback(db: Session, limit: int = 5) -> list[dict[str, str]]:
@@ -194,7 +309,11 @@ def _diagnose_unmatched_feedback(db: Session, limit: int = 5) -> list[dict[str, 
                     saw_mode_mismatch = True
 
             if not matched:
-                reason = "missing_keys" if saw_missing_keys else ("mode_mismatch" if saw_mode_mismatch else "no_snapshot")
+                reason = (
+                    "missing_keys"
+                    if saw_missing_keys
+                    else ("mode_mismatch" if saw_mode_mismatch else "no_snapshot")
+                )
                 unmatched.append({"meter_id": row.meter_id, "reason": reason})
 
         if len(unmatched) >= limit:
@@ -204,7 +323,7 @@ def _diagnose_unmatched_feedback(db: Session, limit: int = 5) -> list[dict[str, 
 
 
 def _next_model_version(db: Session, prefix: str) -> str:
-    """Increment <prefix>_v1 -> <prefix>_v1.1 -> <prefix>_v1.2 ..."""
+    """Increment <prefix>_v1 -> <prefix>_v1.1 -> <prefix>_v1.2 ... (numeric sort)."""
     runs = db.query(ModelTrainingRun.model_version).all()
     artifacts = db.query(ModelArtifact.version).all()
     pattern = re.compile(rf"^{re.escape(prefix)}_v1\.(\d+)$")
@@ -218,36 +337,66 @@ def _next_model_version(db: Session, prefix: str) -> str:
     return f"{prefix}_v1.{max_minor + 1}"
 
 
-def _train_and_validate(
-    X_base: np.ndarray,
-    y_base: np.ndarray,
-    X_fb_list: list[list[float]],
-    y_fb_list: list[int],
-) -> tuple[Pipeline, dict[str, float]]:
-    X_fb = np.nan_to_num(np.asarray(X_fb_list, dtype=float), nan=0.0, posinf=0.0, neginf=0.0)
-    y_fb = np.asarray(y_fb_list, dtype=int)
-
-    X_all = np.vstack([X_base, X_fb])
-    y_all = np.concatenate([y_base, y_fb])
-    weights = np.concatenate(
-        [
-            np.ones(len(y_base), dtype=float),
-            np.full(len(y_fb), 2.0, dtype=float),
-        ]
+def _previous_feedback_count(db: Session, model_mode: str) -> int:
+    """Return total feedback_count used in the most recent non-original training artifact for mode."""
+    prev = (
+        db.query(ModelArtifact)
+        .filter(ModelArtifact.model_mode == model_mode, ModelArtifact.is_original.is_(False))
+        .order_by(desc(ModelArtifact.created_at), desc(ModelArtifact.id))
+        .first()
     )
+    if prev is None or not prev.metrics_json:
+        return 0
+    try:
+        meta = json.loads(prev.metrics_json)
+        return int(meta.get("feedback_count") or 0)
+    except Exception:
+        return 0
 
+
+def _detect_phase_confounding_warning(X: np.ndarray, y: np.ndarray) -> str | None:
+    """Warn if class-0 and class-1 differ systematically by single-phase vs 3-phase spread."""
+    if X.shape[1] < 4:
+        return None
+    spread = X[:, 3]  # max_phase_spread
+    c0 = spread[y == 0]
+    c1 = spread[y == 1]
+    if len(c0) == 0 or len(c1) == 0:
+        return None
+    c0_single_pct = float((c0 == 0.0).mean())
+    c1_single_pct = float((c1 == 0.0).mean())
+    if abs(c0_single_pct - c1_single_pct) >= 0.60:
+        return (
+            "Phase-confounding warning: False Positives and Confirmed Theft differ "
+            f"systematically by phase type ({c0_single_pct * 100:.0f}% vs {c1_single_pct * 100:.0f}% single-phase). "
+            "Collect balanced single-phase and 3-phase feedback."
+        )
+    return None
+
+
+def _train_and_validate(
+    X_all: np.ndarray,
+    y_all: np.ndarray,
+    sample_weights: np.ndarray,
+    base_ok_mask: np.ndarray | None = None,
+) -> tuple[Pipeline, dict[str, float]]:
+    X_all = np.nan_to_num(X_all.astype(float), nan=0.0, posinf=0.0, neginf=0.0)
     pipeline = Pipeline(
         [
             ("scaler", StandardScaler()),
             ("clf", LogisticRegression(class_weight="balanced", random_state=42)),
         ]
     )
-    pipeline.fit(X_all, y_all, clf__sample_weight=weights)
+    pipeline.fit(X_all, y_all, clf__sample_weight=sample_weights)
 
     y_pred = pipeline.predict(X_all)
     y_prob = pipeline.predict_proba(X_all)[:, 1]
-    base_ok_mask = y_base == 0
-    base_ok_pred = pipeline.predict(X_base[base_ok_mask])
+
+    if base_ok_mask is not None and np.any(base_ok_mask):
+        ok_acc = float(accuracy_score(y_all[base_ok_mask], y_pred[base_ok_mask]))
+    else:
+        c0_mask = y_all == 0
+        ok_acc = float(accuracy_score(y_all[c0_mask], y_pred[c0_mask])) if np.any(c0_mask) else 1.0
 
     metrics = {
         "accuracy": round(float(accuracy_score(y_all, y_pred)), 4),
@@ -257,9 +406,7 @@ def _train_and_validate(
         "roc_auc": round(float(roc_auc_score(y_all, y_prob)), 4)
         if len(np.unique(y_all)) > 1
         else 1.0,
-        "base_ok_accuracy": round(float(accuracy_score(y_base[base_ok_mask], base_ok_pred)), 4)
-        if np.any(base_ok_mask)
-        else 1.0,
+        "base_ok_accuracy": round(ok_acc, 4),
     }
 
     if (
@@ -275,13 +422,14 @@ def _train_and_validate(
 
 
 def get_feedback_status(db: Session) -> dict[str, Any]:
-    """Return active model versions, feedback readiness, and unmatched diagnostics."""
+    """Return active model versions, asymmetric gate progress, and unmatched diagnostics."""
     daily_info = get_active_model_info()
     interval_info = get_interval_model_info()
+    min_fp, min_theft = _retrain_thresholds()
 
     total_theft = (
         db.query(MeterTicketFeedback)
-        .filter(MeterTicketFeedback.feedback_label == "Booked as Theft")
+        .filter(MeterTicketFeedback.feedback_label.in_(["Booked as Theft", "Confirmed Theft"]))
         .count()
     )
     total_fp = (
@@ -290,10 +438,10 @@ def get_feedback_status(db: Session) -> dict[str, Any]:
         .count()
     )
 
-    daily_X, _, daily_theft, daily_fp = _collect_verified_feedback(
+    daily_X, _, daily_theft, daily_fp, _ = _collect_verified_feedback_deduped(
         db, "daily_energy", EXPECTED_FEATURE_COLS
     )
-    interval_X, _, interval_theft, interval_fp = _collect_verified_feedback(
+    interval_X, _, interval_theft, interval_fp, _ = _collect_verified_feedback_deduped(
         db, "interval_3phase", INTERVAL_FEATURE_COLS
     )
 
@@ -317,12 +465,15 @@ def get_feedback_status(db: Session) -> dict[str, Any]:
         "theft_confirmed": total_theft,
         "false_positives": total_fp,
         "total_verified_labels": total_theft + total_fp,
+        "min_retrain_false_positives": min_fp,
+        "min_retrain_theft": min_theft,
         "ready_daily_feedback": ready_daily,
         "ready_daily_theft": daily_theft,
         "ready_daily_false_positive": daily_fp,
         "ready_interval_feedback": ready_interval,
         "ready_interval_theft": interval_theft,
         "ready_interval_false_positive": interval_fp,
+        "interval_gate_met": (interval_fp >= min_fp and interval_theft >= min_theft),
         "total_ready_feedback": total_ready,
         "new_labels_since_last_train": new_since_last,
         "unmatched_feedback_meters": unmatched,
@@ -341,17 +492,11 @@ def _save_and_persist_artifact(
     feature_cols: list[str],
     new_version: str,
     filename_prefix: str,
-    feedback_count: int,
-    theft_count: int,
-    fp_count: int,
-    base_count: int,
+    lineage: dict[str, int],
     metrics: dict[str, float],
     output_dir: Path | None = None,
 ) -> tuple[Path, str, str, str]:
-    """Write .joblib locally, compute SHA-256, upload to B2 if configured, then record DB rows.
-
-    Only marks is_active=True after off-disk persistence succeeds.
-    """
+    """Write .joblib locally, compute SHA-256, upload to B2 if configured, then record DB rows."""
     now = datetime.now(timezone.utc)
     trained_at_iso = now.isoformat()
 
@@ -369,7 +514,6 @@ def _save_and_persist_artifact(
     raw_bytes = artifact_path.read_bytes()
     checksum = _sha256_bytes(raw_bytes)
 
-    # Persist to Backblaze B2 when configured; keep local path in local mode
     remote_key = f"models/{model_mode}/{new_version}.joblib"
     if settings.use_cloud_storage:
         storage_backend, storage_key = upload_model_bytes(remote_key, raw_bytes)
@@ -378,13 +522,13 @@ def _save_and_persist_artifact(
 
     meta_payload = {
         **metrics,
-        "feedback_count": feedback_count,
-        "theft_count": theft_count,
-        "false_positive_count": fp_count,
-        "base_samples_used": base_count,
+        **lineage,
+        "feedback_count": lineage["previous_feedback_rows"] + lineage["new_feedback_rows"],
+        "theft_count": lineage["total_theft_count"],
+        "false_positive_count": lineage["total_false_positive_count"],
+        "base_samples_used": lineage["base_rows"],
     }
 
-    # Deactivate prior artifacts for this mode and activate the new one atomically
     db.query(ModelArtifact).filter(
         ModelArtifact.model_mode == model_mode,
         ModelArtifact.is_active.is_(True),
@@ -398,6 +542,7 @@ def _save_and_persist_artifact(
             storage_key=storage_key,
             sha256=checksum,
             is_active=True,
+            is_original=False,
             metrics_json=json.dumps(meta_payload),
             created_at=now,
         )
@@ -406,10 +551,10 @@ def _save_and_persist_artifact(
         ModelTrainingRun(
             model_version=new_version,
             artifact_path=str(artifact_path.resolve()),
-            feedback_count=feedback_count,
-            theft_count=theft_count,
-            false_positive_count=fp_count,
-            metrics_json=metrics,
+            feedback_count=meta_payload["feedback_count"],
+            theft_count=lineage["total_theft_count"],
+            false_positive_count=lineage["total_false_positive_count"],
+            metrics_json=meta_payload,
             trained_at=now,
         )
     )
@@ -442,11 +587,8 @@ def _ensure_local_verified_artifact(
     else:
         local_path = target_dir / f"{art.model_mode}_{art.version}.joblib"
 
-    # Never allow remote downloads to overwrite bundled base v1 artifact
     if art.storage_backend != "local_disk" and local_path.resolve() == MODEL_ARTIFACT_PATH.resolve():
-        raise RuntimeError(
-            f"Refusing to overwrite bundled base artifact '{MODEL_ARTIFACT_PATH}'."
-        )
+        raise RuntimeError(f"Refusing to overwrite bundled base artifact '{MODEL_ARTIFACT_PATH}'.")
 
     if local_path.exists():
         data = local_path.read_bytes()
@@ -483,13 +625,18 @@ def restore_active_models_from_db(
     db: Session,
     models_dir: Path | None = None,
 ) -> dict[str, str | None]:
-    """Restore active retrained models from DB/B2 on startup with SHA-256 verification."""
+    """Seed original baselines and restore active retrained models on startup."""
+    seed_original_models(db)
     restored: dict[str, str | None] = {"daily_energy": None, "interval_3phase": None}
 
     for mode in ("daily_energy", "interval_3phase"):
         art = (
             db.query(ModelArtifact)
-            .filter(ModelArtifact.model_mode == mode, ModelArtifact.is_active.is_(True))
+            .filter(
+                ModelArtifact.model_mode == mode,
+                ModelArtifact.is_active.is_(True),
+                ModelArtifact.is_original.is_(False),
+            )
             .order_by(desc(ModelArtifact.created_at))
             .first()
         )
@@ -520,65 +667,29 @@ def restore_active_models_from_db(
 
 
 def get_model_history(db: Session) -> dict[str, Any]:
-    """Return version history for both modes including bundled base v1 rollback entries."""
-    rows = db.query(ModelArtifact).order_by(desc(ModelArtifact.created_at)).all()
+    """Return version history for both modes (originals marked is_original=True)."""
+    seed_original_models(db)
+    rows = db.query(ModelArtifact).order_by(desc(ModelArtifact.created_at), desc(ModelArtifact.id)).all()
     items: list[dict[str, Any]] = []
-    seen_daily_v1 = False
-    seen_interval_v1 = False
-
-    has_active_daily = any(r.model_mode == "daily_energy" and r.is_active for r in rows)
-    has_active_interval = any(r.model_mode == "interval_3phase" and r.is_active for r in rows)
 
     for r in rows:
-        if r.model_mode == "daily_energy" and r.version == BASE_DAILY_VERSION:
-            seen_daily_v1 = True
-        if r.model_mode == "interval_3phase" and r.version == BASE_INTERVAL_VERSION:
-            seen_interval_v1 = True
-
         try:
             metrics = json.loads(r.metrics_json) if r.metrics_json else {}
         except Exception:
             metrics = {}
 
+        is_orig = bool(r.is_original) or ((r.model_mode, r.version) in PROTECTED_ORIGINAL_VERSIONS)
         items.append(
             {
                 "id": r.id,
                 "model_mode": r.model_mode,
                 "version": r.version,
                 "is_active": bool(r.is_active),
+                "is_original": is_orig,
                 "storage_backend": r.storage_backend,
                 "sha256": r.sha256,
                 "metrics": metrics,
                 "created_at": r.created_at.isoformat() if r.created_at else None,
-            }
-        )
-
-    if not seen_daily_v1:
-        info = get_active_model_info()
-        items.append(
-            {
-                "id": None,
-                "model_mode": "daily_energy",
-                "version": BASE_DAILY_VERSION,
-                "is_active": not has_active_daily,
-                "storage_backend": "bundled",
-                "sha256": None,
-                "metrics": {"note": "Bundled base v1 model"},
-                "created_at": info.get("trained_at"),
-            }
-        )
-
-    if not seen_interval_v1:
-        items.append(
-            {
-                "id": None,
-                "model_mode": "interval_3phase",
-                "version": BASE_INTERVAL_VERSION,
-                "is_active": not has_active_interval,
-                "storage_backend": "bundled",
-                "sha256": None,
-                "metrics": {"note": "Bundled rules + daily rollup fallback"},
-                "created_at": None,
             }
         )
 
@@ -594,19 +705,24 @@ def rollback_model(
     version: str,
     models_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Roll back active model for a mode to base v1 or a stored ModelArtifact version."""
+    """Activate/switch between original baseline models and any retained retrained version."""
     if model_mode not in {"daily_energy", "interval_3phase"}:
         raise ValueError("model_mode must be 'daily_energy' or 'interval_3phase'.")
 
-    is_base = (
-        (model_mode == "daily_energy" and version == BASE_DAILY_VERSION)
-        or (model_mode == "interval_3phase" and version == BASE_INTERVAL_VERSION)
-    )
+    seed_original_models(db)
+    is_base = (model_mode, version) in PROTECTED_ORIGINAL_VERSIONS
     if is_base:
         db.query(ModelArtifact).filter(
             ModelArtifact.model_mode == model_mode,
             ModelArtifact.is_active.is_(True),
         ).update({"is_active": False}, synchronize_session=False)
+        orig_row = (
+            db.query(ModelArtifact)
+            .filter(ModelArtifact.model_mode == model_mode, ModelArtifact.version == version)
+            .first()
+        )
+        if orig_row is not None:
+            orig_row.is_active = True
         db.commit()
 
         if model_mode == "daily_energy":
@@ -618,6 +734,7 @@ def rollback_model(
             "model_mode": model_mode,
             "active_version": version,
             "storage_backend": "bundled",
+            "is_original": True,
         }
 
     art = (
@@ -637,15 +754,8 @@ def rollback_model(
     art.is_active = True
     try:
         db.commit()
-    except Exception as exc:
+    except Exception:
         db.rollback()
-        if storage_backend != "local_disk":
-            logger.warning(
-                "DB commit failed after uploading '%s' to %s (%s); remote object may be orphaned.",
-                storage_key,
-                storage_backend,
-                exc,
-            )
         raise
 
     if model_mode == "daily_energy":
@@ -657,6 +767,74 @@ def rollback_model(
         "model_mode": model_mode,
         "active_version": art.version,
         "storage_backend": art.storage_backend,
+        "is_original": bool(art.is_original),
+    }
+
+
+def delete_model_version(
+    db: Session,
+    model_mode: str,
+    version: str,
+) -> dict[str, Any]:
+    """Delete an inactive, non-original faulty model from DB, B2, and local cache."""
+    if model_mode not in {"daily_energy", "interval_3phase"}:
+        raise ValueError("model_mode must be 'daily_energy' or 'interval_3phase'.")
+
+    if (model_mode, version) in PROTECTED_ORIGINAL_VERSIONS:
+        raise PermissionError("Original baseline models cannot be deleted.")
+
+    art = (
+        db.query(ModelArtifact)
+        .filter(ModelArtifact.model_mode == model_mode, ModelArtifact.version == version)
+        .first()
+    )
+    if art is None:
+        raise LookupError(f"Model artifact '{model_mode}/{version}' not found.")
+
+    if bool(art.is_original):
+        raise PermissionError("Original baseline models cannot be deleted.")
+
+    if bool(art.is_active):
+        raise ModelConflictError(
+            "Switch to another model (such as the original baseline) before deleting the active model."
+        )
+
+    storage_backend = art.storage_backend
+    storage_key = art.storage_key
+
+    # Delete DB record first (AnalysisRun has no FK to ModelArtifact so history stays readable)
+    db.delete(art)
+    try:
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+
+    # Clean up remote B2 object idempotently
+    b2_ok, b2_status = delete_model_object(storage_key, storage_backend)
+    warning_msg = None
+    if not b2_ok:
+        warning_msg = f"Model deleted from DB, but remote cleanup warned: {b2_status}"
+        logger.warning(warning_msg)
+
+    # Remove local cached copy (never touch bundled original!)
+    local_removed = False
+    candidate = Path(storage_key) if storage_backend == "local_disk" else (MODELS_DIR / f"{model_mode}_{version}.joblib")
+    if candidate.exists() and candidate.resolve() != MODEL_ARTIFACT_PATH.resolve():
+        try:
+            candidate.unlink()
+            local_removed = True
+        except OSError as exc:
+            logger.warning("Could not remove local cache '%s': %s", candidate, exc)
+
+    return {
+        "deleted": True,
+        "model_mode": model_mode,
+        "version": version,
+        "storage_backend": storage_backend,
+        "remote_cleanup_status": b2_status,
+        "local_cache_removed": local_removed,
+        "warning": warning_msg,
     }
 
 
@@ -664,19 +842,40 @@ def retrain_daily_model(
     db: Session,
     output_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Retrain the daily_energy supervised classifier with verified field feedback."""
-    X_fb_list, y_fb_list, theft_count, fp_count = _collect_verified_feedback(
+    """Cumulatively retrain daily_energy using confirmed REAL base data + verified feedback."""
+    X_fb_list, y_fb_list, theft_count, fp_count, dedup_count = _collect_verified_feedback_deduped(
         db, "daily_energy", EXPECTED_FEATURE_COLS
     )
-    feedback_count = len(X_fb_list)
-    if feedback_count < 1:
+    total_fb = len(X_fb_list)
+    if total_fb < 1:
         raise ValueError(
             "Retraining daily_energy requires at least 1 verified feedback sample with saved features."
         )
 
-    X_base, y_base = _load_base_seed(BASE_DAILY_SEED_PATH, EXPECTED_FEATURE_COLS)
-    pipeline, metrics = _train_and_validate(X_base, y_base, X_fb_list, y_fb_list)
+    prev_fb = _previous_feedback_count(db, "daily_energy")
+    new_fb = max(0, total_fb - prev_fb)
+
+    X_base, y_base = _load_real_daily_base()
+    X_fb = np.nan_to_num(np.asarray(X_fb_list, dtype=float), nan=0.0, posinf=0.0, neginf=0.0)
+    y_fb = np.asarray(y_fb_list, dtype=int)
+
+    X_all = np.vstack([X_base, X_fb])
+    y_all = np.concatenate([y_base, y_fb])
+    weights = np.concatenate([np.ones(len(y_base)), np.full(len(y_fb), 2.0)])
+    base_ok_mask = np.concatenate([y_base == 0, np.zeros(len(y_fb), dtype=bool)])
+
+    pipeline, metrics = _train_and_validate(X_all, y_all, weights, base_ok_mask=base_ok_mask)
     new_version = _next_model_version(db, "supervised")
+
+    lineage = {
+        "base_rows": int(len(y_base)),
+        "previous_feedback_rows": min(prev_fb, total_fb),
+        "new_feedback_rows": new_fb,
+        "deduplicated_rows": dedup_count,
+        "total_false_positive_count": fp_count,
+        "total_theft_count": theft_count,
+        "training_samples_total": int(len(y_all)),
+    }
 
     artifact_path, trained_at_iso, storage_backend, checksum = _save_and_persist_artifact(
         db=db,
@@ -685,10 +884,7 @@ def retrain_daily_model(
         feature_cols=EXPECTED_FEATURE_COLS,
         new_version=new_version,
         filename_prefix="daily_changeover",
-        feedback_count=feedback_count,
-        theft_count=theft_count,
-        fp_count=fp_count,
-        base_count=int(len(y_base)),
+        lineage=lineage,
         metrics=metrics,
         output_dir=output_dir,
     )
@@ -699,11 +895,13 @@ def retrain_daily_model(
         "model_version": new_version,
         "storage_backend": storage_backend,
         "sha256": checksum,
-        "feedback_samples_used": feedback_count,
+        "feedback_samples_used": total_fb,
         "theft_count": theft_count,
         "false_positive_count": fp_count,
         "base_samples_used": int(len(y_base)),
+        **lineage,
         "metrics": metrics,
+        "warning": None,
         "trained_at": trained_at_iso,
     }
 
@@ -712,19 +910,44 @@ def retrain_interval_model(
     db: Session,
     output_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Retrain the interval_3phase supervised classifier with verified field feedback."""
-    X_fb_list, y_fb_list, theft_count, fp_count = _collect_verified_feedback(
+    """Real-data-only cumulative retraining for interval_3phase with 15 FP / 10 Theft gate.
+
+    Zero synthetic seed rows are loaded or concatenated.
+    """
+    min_fp, min_theft = _retrain_thresholds()
+    X_fb_list, y_fb_list, theft_count, fp_count, dedup_count = _collect_verified_feedback_deduped(
         db, "interval_3phase", INTERVAL_FEATURE_COLS
     )
-    feedback_count = len(X_fb_list)
-    if feedback_count < 1:
+    total_fb = len(X_fb_list)
+
+    if fp_count < min_fp or theft_count < min_theft:
         raise ValueError(
-            "Retraining interval_3phase requires at least 1 verified feedback sample with saved features."
+            f"Retrain blocked: need at least {min_fp} False Positives and {min_theft} "
+            f"Confirmed Theft verified samples (currently {fp_count} / {theft_count})."
         )
 
-    X_base, y_base = _load_base_seed(BASE_INTERVAL_SEED_PATH, INTERVAL_FEATURE_COLS)
-    pipeline, metrics = _train_and_validate(X_base, y_base, X_fb_list, y_fb_list)
+    prev_fb = _previous_feedback_count(db, "interval_3phase")
+    new_fb = max(0, total_fb - prev_fb)
+
+    X_all = np.nan_to_num(np.asarray(X_fb_list, dtype=float), nan=0.0, posinf=0.0, neginf=0.0)
+    y_all = np.asarray(y_fb_list, dtype=int)
+    weights = np.ones(len(y_all), dtype=float)
+
+    pipeline, metrics = _train_and_validate(X_all, y_all, weights, base_ok_mask=(y_all == 0))
+    warning_msg = _detect_phase_confounding_warning(X_all, y_all)
+    if warning_msg:
+        logger.warning("interval_3phase retrain warning: %s", warning_msg)
+
     new_version = _next_model_version(db, "interval_changeover")
+    lineage = {
+        "base_rows": 0,  # Zero synthetic data!
+        "previous_feedback_rows": min(prev_fb, total_fb),
+        "new_feedback_rows": new_fb,
+        "deduplicated_rows": dedup_count,
+        "total_false_positive_count": fp_count,
+        "total_theft_count": theft_count,
+        "training_samples_total": int(len(y_all)),
+    }
 
     artifact_path, trained_at_iso, storage_backend, checksum = _save_and_persist_artifact(
         db=db,
@@ -733,10 +956,7 @@ def retrain_interval_model(
         feature_cols=INTERVAL_FEATURE_COLS,
         new_version=new_version,
         filename_prefix="interval_model",
-        feedback_count=feedback_count,
-        theft_count=theft_count,
-        fp_count=fp_count,
-        base_count=int(len(y_base)),
+        lineage=lineage,
         metrics=metrics,
         output_dir=output_dir,
     )
@@ -747,11 +967,13 @@ def retrain_interval_model(
         "model_version": new_version,
         "storage_backend": storage_backend,
         "sha256": checksum,
-        "feedback_samples_used": feedback_count,
+        "feedback_samples_used": total_fb,
         "theft_count": theft_count,
         "false_positive_count": fp_count,
-        "base_samples_used": int(len(y_base)),
+        "base_samples_used": 0,
+        **lineage,
         "metrics": metrics,
+        "warning": warning_msg,
         "trained_at": trained_at_iso,
     }
 
@@ -760,12 +982,21 @@ def retrain_available_models(
     db: Session,
     output_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Retrain whichever mode(s) have verified feedback with saved features."""
-    daily_X, _, _, _ = _collect_verified_feedback(db, "daily_energy", EXPECTED_FEATURE_COLS)
-    interval_X, _, _, _ = _collect_verified_feedback(db, "interval_3phase", INTERVAL_FEATURE_COLS)
+    """Retrain whichever mode(s) satisfy their real-data feedback gates."""
+    min_fp, min_theft = _retrain_thresholds()
+    daily_X, _, _, _, _ = _collect_verified_feedback_deduped(db, "daily_energy", EXPECTED_FEATURE_COLS)
+    interval_X, _, int_theft, int_fp, _ = _collect_verified_feedback_deduped(
+        db, "interval_3phase", INTERVAL_FEATURE_COLS
+    )
     unmatched = _diagnose_unmatched_feedback(db, limit=5)
 
-    if not daily_X and not interval_X:
+    interval_eligible = (int_fp >= min_fp and int_theft >= min_theft)
+    if not daily_X and not interval_eligible:
+        if interval_X:
+            raise ValueError(
+                f"Retrain blocked: need at least {min_fp} False Positives and {min_theft} "
+                f"Confirmed Theft verified samples (currently {int_fp} / {int_theft})."
+            )
         total_labeled = (
             db.query(MeterTicketFeedback)
             .filter(MeterTicketFeedback.feedback_label.in_(list(FEEDBACK_LABEL_MAP.keys())))
@@ -776,13 +1007,14 @@ def retrain_available_models(
             ids = ", ".join(f"{u['meter_id']} ({u['reason']})" for u in unmatched[:3])
             hint = f" Unmatched labeled meter(s): {ids}. Re-upload their source file to capture snapshots."
         raise ValueError(
-            f"Retraining requires at least 1 verified feedback sample (daily_energy or interval_3phase) "
-            f"with saved features. Currently ready: 0 daily, 0 interval "
-            f"(total labeled feedback rows: {total_labeled}).{hint}"
+            f"Retraining requires at least 1 verified daily_energy sample or "
+            f"{min_fp} False Positives + {min_theft} Confirmed Theft interval_3phase samples "
+            f"(currently 0 daily, {int_fp} FP / {int_theft} Theft interval; total labeled rows: {total_labeled}).{hint}"
         )
 
     results: dict[str, Any] = {}
     retrained_modes: list[str] = []
+    warnings: list[str] = []
     total_used = 0
     total_theft = 0
     total_fp = 0
@@ -794,23 +1026,40 @@ def retrain_available_models(
         total_used += res_d["feedback_samples_used"]
         total_theft += res_d["theft_count"]
         total_fp += res_d["false_positive_count"]
+        if res_d.get("warning"):
+            warnings.append(res_d["warning"])
 
-    if interval_X:
+    if interval_eligible:
         res_i = retrain_interval_model(db, output_dir=output_dir)
         results["interval_3phase"] = res_i
         retrained_modes.append("interval_3phase")
         total_used += res_i["feedback_samples_used"]
         total_theft += res_i["theft_count"]
         total_fp += res_i["false_positive_count"]
+        if res_i.get("warning"):
+            warnings.append(res_i["warning"])
+    elif interval_X:
+        warnings.append(
+            f"Skipped interval_3phase: need at least {min_fp} False Positives and {min_theft} "
+            f"Confirmed Theft verified samples (currently {int_fp} / {int_theft})."
+        )
 
-    primary = results.get("daily_energy") or results["interval_3phase"]
+    primary = results.get("interval_3phase") or results["daily_energy"]
     return {
         "retrained_modes": retrained_modes,
         "model_version": primary["model_version"],
         "feedback_samples_used": total_used,
         "theft_count": total_theft,
         "false_positive_count": total_fp,
+        "base_rows": primary["base_rows"],
+        "previous_feedback_rows": primary["previous_feedback_rows"],
+        "new_feedback_rows": primary["new_feedback_rows"],
+        "deduplicated_rows": primary["deduplicated_rows"],
+        "total_false_positive_count": primary["total_false_positive_count"],
+        "total_theft_count": primary["total_theft_count"],
+        "training_samples_total": primary["training_samples_total"],
         "metrics": primary["metrics"],
+        "warning": " ".join(warnings) if warnings else None,
         "trained_at": primary["trained_at"],
         "unmatched_feedback_meters": unmatched,
         "results": results,

@@ -133,3 +133,23 @@ def download_model_bytes(storage_key: str, storage_backend: str) -> bytes:
     if not path.exists():
         raise FileNotFoundError(f"Local model artifact not found: {storage_key}")
     return path.read_bytes()
+
+
+def delete_model_object(storage_key: str, storage_backend: str) -> tuple[bool, str]:
+    """Delete a model artifact from S3/Backblaze B2 idempotently.
+
+    Returns (deleted_ok, status_message). Never raises on missing objects.
+    """
+    if storage_backend not in {"backblaze_b2", "cloudflare_r2"}:
+        return True, "not_remote"
+
+    bucket = settings.r2_bucket_name.strip()
+    try:
+        client = _s3_client()
+        client.delete_object(Bucket=bucket, Key=storage_key)
+        return True, "deleted_from_remote"
+    except Exception as exc:
+        err_text = str(exc)
+        if "404" in err_text or "NoSuchKey" in err_text or "NotFound" in err_text:
+            return True, "already_missing_remote"
+        return False, f"remote_delete_failed: {err_text}"

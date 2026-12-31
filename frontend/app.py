@@ -46,6 +46,21 @@ def _auth_headers() -> dict[str, str]:
 def _format_http_error(resp: requests.Response) -> str:
     if resp.status_code == 401:
         return "Unauthorized (401): Missing or invalid API key. Check METERMIND_API_KEY in Streamlit secrets."
+    if resp.status_code == 403:
+        try:
+            return f"Forbidden (403): {resp.json().get('detail', 'Action is protected.')}"
+        except Exception:
+            return "Forbidden (403): Action is protected."
+    if resp.status_code == 404:
+        try:
+            return f"Not Found (404): {resp.json().get('detail', 'Resource not found.')}"
+        except Exception:
+            return "Not Found (404): Resource not found."
+    if resp.status_code == 409:
+        try:
+            return f"Conflict (409): {resp.json().get('detail', 'Cannot delete active model.')}"
+        except Exception:
+            return "Conflict (409): Cannot delete active model."
     try:
         return resp.json().get("detail", resp.text)
     except Exception:
@@ -1190,35 +1205,51 @@ elif active_page == "Tickets & Feedback":
     if ok_m:
         with st.container(border=True):
             st.markdown('<div class="mm-section-title" style="margin-top:0;">Model Feedback Loop</div>', unsafe_allow_html=True)
-            mf1, mf2, mf3, mf4 = st.columns([1.4, 1.8, 1.5, 1.4])
+
+            # Display one-shot persisted feedback/warning banners from prior rerun
+            flash = st.session_state.pop("ml_flash_message", None)
+            if flash:
+                kind, text = flash
+                if kind == "success":
+                    st.success(text)
+                elif kind == "warning":
+                    st.warning(text)
+                elif kind == "error":
+                    st.error(text)
+                else:
+                    st.info(text)
+            flash_warn = st.session_state.pop("ml_flash_warning", None)
+            if flash_warn:
+                st.warning(flash_warn)
+
+            min_fp = int(m_data.get("min_retrain_false_positives", 15))
+            min_th = int(m_data.get("min_retrain_theft", 10))
+            int_fp = int(m_data.get("ready_interval_false_positive", 0))
+            int_th = int(m_data.get("ready_interval_theft", 0))
+            ready_daily = int(m_data.get("ready_daily_feedback", 0))
+
+            mf1, mf2, mf3, mf4 = st.columns([1.4, 2.0, 1.8, 1.3])
             with mf1:
-                int_ver = m_data.get("active_interval_model_version")
-                int_badge = (
-                    f' <span class="mm-badge mm-badge-mode">{int_ver}</span>'
-                    if int_ver
-                    else ""
-                )
+                int_ver = m_data.get("active_interval_model_version") or "base_interval_v1"
                 st.markdown(
-                    f'<div class="mm-kpi-label">Active Model Version</div>'
+                    f'<div class="mm-kpi-label">Active Models</div>'
                     f'<div style="margin-top:0.2rem;display:flex;gap:0.3rem;flex-wrap:wrap;">'
-                    f'<span class="mm-badge mm-badge-model">{m_data.get("active_model_version", "supervised_v1")}</span>'
-                    f'{int_badge}</div>',
+                    f'<span class="mm-badge mm-badge-model" style="white-space:nowrap;">{m_data.get("active_model_version", "supervised_v1")}</span>'
+                    f'<span class="mm-badge mm-badge-mode" style="white-space:nowrap;">{int_ver}</span></div>',
                     unsafe_allow_html=True,
                 )
             with mf2:
                 st.markdown(
-                    f'<div class="mm-kpi-label">Verified Field Labels</div>'
-                    f'<div style="font-size:0.95rem;font-weight:700;margin-top:0.15rem;">'
-                    f'{m_data.get("theft_confirmed", 0)} Confirmed Theft · {m_data.get("false_positives", 0)} False Positives</div>',
+                    f'<div class="mm-kpi-label">Interval Retrain Gate</div>'
+                    f'<div style="font-size:0.9rem;font-weight:700;margin-top:0.15rem;">'
+                    f'False Positives: {int_fp} / {min_fp} · Confirmed Theft: {int_th} / {min_th}</div>',
                     unsafe_allow_html=True,
                 )
             with mf3:
-                ready_daily = int(m_data.get("ready_daily_feedback", 0))
-                ready_interval = int(m_data.get("ready_interval_feedback", 0))
                 st.markdown(
-                    f'<div class="mm-kpi-label">Ready for Retrain</div>'
-                    f'<div style="font-size:0.95rem;font-weight:700;margin-top:0.15rem;">'
-                    f'{ready_daily} Daily · {ready_interval} Interval</div>',
+                    f'<div class="mm-kpi-label">Total Verified Labels</div>'
+                    f'<div style="font-size:0.9rem;font-weight:700;margin-top:0.15rem;">'
+                    f'{ready_daily} Daily · {int_fp + int_th} Interval ready</div>',
                     unsafe_allow_html=True,
                 )
             with mf4:
@@ -1228,22 +1259,28 @@ elif active_page == "Tickets & Feedback":
                     type="primary",
                     use_container_width=True,
                 ):
-                    with st.spinner("Retraining supervised model with verified field feedback..."):
+                    with st.spinner("Retraining supervised model with cumulative real feedback..."):
                         ok_ret, ret_res = api_post_json("/model/retrain", {}, timeout=90)
                     if ok_ret:
                         modes_str = ", ".join(ret_res.get("retrained_modes", []))
                         metrics = ret_res.get("metrics", {})
-                        st.success(
-                            f"Hot-reloaded **{ret_res['model_version']}** ({modes_str}) using "
-                            f"**{ret_res['feedback_samples_used']}** verified feedback samples "
-                            f"(Acc: `{metrics.get('accuracy')}`, Recall: `{metrics.get('recall')}`, "
-                            f"Base OK Acc: `{metrics.get('base_ok_accuracy')}`)."
+                        base_r = ret_res.get("base_rows", 0)
+                        prev_r = ret_res.get("previous_feedback_rows", 0)
+                        new_r = ret_res.get("new_feedback_rows", 0)
+                        tot_r = ret_res.get("training_samples_total", ret_res.get("feedback_samples_used", 0))
+                        st.session_state["ml_flash_message"] = (
+                            "success",
+                            f"Hot-reloaded **{ret_res['model_version']}** ({modes_str}) — "
+                            f"Lineage: Base `{base_r}` + Previous `{prev_r}` + New `{new_r}` = Total `{tot_r}` "
+                            f"(Train Acc: `{metrics.get('accuracy')}`, Recall: `{metrics.get('recall')}`).",
                         )
-                        # Refresh sidebar health badge with new active model_version
+                        if ret_res.get("warning"):
+                            st.session_state["ml_flash_warning"] = ret_res["warning"]
                         st.session_state["health_cache"] = api_get("/health", timeout=20)
                         st.rerun()
                     else:
-                        st.warning(f"Retraining skipped: {ret_res}")
+                        st.session_state["ml_flash_message"] = ("warning", f"Retraining skipped: {ret_res}")
+                        st.rerun()
 
             # Unmatched feedback diagnostic hint when labeled rows lack snapshots
             unmatched_list = m_data.get("unmatched_feedback_meters") or []
@@ -1264,22 +1301,30 @@ elif active_page == "Tickets & Feedback":
                 if not hist_items:
                     st.caption("No model history entries found.")
                 else:
+                    confirm_del_key = st.session_state.get("confirm_delete_model")
                     for entry in hist_items:
-                        hc1, hc2, hc3, hc4 = st.columns([2.9, 1.1, 2.3, 1.0])
+                        m_mode = entry["model_mode"]
+                        m_ver = entry["version"]
+                        entry_key = f"{m_mode}::{m_ver}"
                         is_act = bool(entry.get("is_active"))
-                        badge_html = (
+                        is_orig = bool(entry.get("is_original"))
+
+                        hc1, hc2, hc3, hc4 = st.columns([3.0, 1.0, 2.2, 1.5])
+                        status_pill = (
                             '<span class="mm-badge mm-badge-low" style="white-space:nowrap;">Active</span>'
                             if is_act
                             else '<span class="mm-badge mm-badge-mode" style="white-space:nowrap;">Inactive</span>'
                         )
+                        orig_pill = (
+                            ' <span class="mm-badge mm-badge-model" style="white-space:nowrap;">Original · Protected</span>'
+                            if is_orig
+                            else ""
+                        )
                         metrics_e = entry.get("metrics") or {}
                         if "accuracy" in metrics_e:
-                            n_base = metrics_e.get("base_samples_used")
-                            n_fb = metrics_e.get("feedback_count")
-                            if n_base is not None and n_fb is not None:
-                                desc = f"Train Acc: {metrics_e['accuracy']:.2f} (n={int(n_base) + int(n_fb)})"
-                            elif n_fb is not None:
-                                desc = f"Train Acc: {metrics_e['accuracy']:.2f} (fb={int(n_fb)})"
+                            n_tot = metrics_e.get("training_samples_total")
+                            if n_tot is not None:
+                                desc = f"Train Acc: {metrics_e['accuracy']:.2f} (n={int(n_tot)})"
                             else:
                                 desc = f"Train Acc: {metrics_e['accuracy']:.2f}"
                         else:
@@ -1291,8 +1336,8 @@ elif active_page == "Tickets & Feedback":
 
                         with hc1:
                             st.markdown(
-                                f'<div style="display:flex;align-items:center;gap:0.4rem;white-space:nowrap;flex-wrap:nowrap;">'
-                                f'<strong>{entry["version"]}</strong> · <code>{entry["model_mode"]}</code> {badge_html}'
+                                f'<div style="display:flex;align-items:center;gap:0.35rem;white-space:nowrap;flex-wrap:wrap;">'
+                                f'<strong>{m_ver}</strong> · <code>{m_mode}</code> {status_pill}{orig_pill}'
                                 f'</div>',
                                 unsafe_allow_html=True,
                             )
@@ -1301,26 +1346,55 @@ elif active_page == "Tickets & Feedback":
                         with hc3:
                             st.caption(meta_line or "—")
                         with hc4:
-                            if not is_act:
-                                if st.button(
-                                    "Rollback",
-                                    key=f"rb_{entry['model_mode']}_{entry['version']}",
-                                    use_container_width=True,
-                                ):
-                                    with st.spinner(f"Rolling back {entry['model_mode']} to {entry['version']}…"):
-                                        ok_rb, rb_res = api_post_json(
-                                            "/model/rollback",
-                                            {
-                                                "model_mode": entry["model_mode"],
-                                                "version": entry["version"],
-                                            },
-                                        )
-                                    if ok_rb:
-                                        st.success(f"Rolled back **{entry['model_mode']}** to **{entry['version']}**.")
-                                        st.session_state["health_cache"] = api_get("/health", timeout=20)
-                                        st.rerun()
-                                    else:
-                                        st.error(str(rb_res))
+                            if is_act and not is_orig:
+                                st.caption("Switch away to delete")
+                            elif not is_act:
+                                b_act, b_del = st.columns([1.2, 1.0])
+                                with b_act:
+                                    if st.button("Activate", key=f"rb_{m_mode}_{m_ver}", use_container_width=True):
+                                        with st.spinner(f"Switching {m_mode} to {m_ver}…"):
+                                            ok_rb, rb_res = api_post_json(
+                                                "/model/rollback",
+                                                {"model_mode": m_mode, "version": m_ver},
+                                            )
+                                        if ok_rb:
+                                            st.session_state["ml_flash_message"] = (
+                                                "success",
+                                                f"Activated **{m_mode}** → **{m_ver}**.",
+                                            )
+                                            st.session_state["health_cache"] = api_get("/health", timeout=20)
+                                            st.rerun()
+                                        else:
+                                            st.session_state["ml_flash_message"] = ("error", str(rb_res))
+                                            st.rerun()
+                                with b_del:
+                                    if not is_orig:
+                                        if confirm_del_key == entry_key:
+                                            if st.button("Confirm", key=f"cdel_{m_mode}_{m_ver}", type="primary", use_container_width=True):
+                                                ok_d, d_res = api_delete(f"/model/{m_mode}/{m_ver}")
+                                                st.session_state.pop("confirm_delete_model", None)
+                                                if ok_d:
+                                                    st.session_state["ml_flash_message"] = (
+                                                        "success",
+                                                        f"Deleted **{m_mode}/{m_ver}** ({d_res.get('remote_cleanup_status', 'ok')}).",
+                                                    )
+                                                    if d_res.get("warning"):
+                                                        st.session_state["ml_flash_warning"] = d_res["warning"]
+                                                else:
+                                                    st.session_state["ml_flash_message"] = ("error", str(d_res))
+                                                st.rerun()
+                                        else:
+                                            if st.button("Delete", key=f"del_{m_mode}_{m_ver}", use_container_width=True):
+                                                st.session_state["confirm_delete_model"] = entry_key
+                                                st.rerun()
+                        if confirm_del_key == entry_key and not is_act and not is_orig:
+                            c_warn, c_cancel = st.columns([4.5, 1.0])
+                            with c_warn:
+                                st.caption(f"Confirm permanent deletion of **{m_mode}/{m_ver}** from database & storage?")
+                            with c_cancel:
+                                if st.button("Cancel", key=f"xdel_{m_mode}_{m_ver}", use_container_width=True):
+                                    st.session_state.pop("confirm_delete_model", None)
+                                    st.rerun()
 
     if not ok_t:
         st.error(f"Failed to load tickets: {t_data}")

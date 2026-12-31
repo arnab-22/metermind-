@@ -45,6 +45,8 @@ from backend.db import (
     init_db,
 )
 from backend.retrain import (
+    ModelConflictError,
+    delete_model_version,
     get_feedback_status,
     get_model_history,
     restore_active_models_from_db,
@@ -734,7 +736,7 @@ def model_history(db: Session = Depends(get_db)):
 
 @app.post("/model/rollback", dependencies=[Depends(require_api_key)])
 def trigger_model_rollback(payload: ModelRollbackRequest, db: Session = Depends(get_db)):
-    """Roll back active model for a mode to base v1 or a stored version."""
+    """Switch/activate between original baseline models and any retained retrained version."""
     try:
         return rollback_model(db, payload.model_mode, payload.version)
     except LookupError as exc:
@@ -743,6 +745,23 @@ def trigger_model_rollback(payload: ModelRollbackRequest, db: Session = Depends(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Model rollback failed: {exc}") from exc
+
+
+@app.delete("/model/{model_mode}/{version}", dependencies=[Depends(require_api_key)])
+def remove_model_version(model_mode: str, version: str, db: Session = Depends(get_db)):
+    """Delete an inactive, non-original faulty model from DB, B2, and local cache."""
+    try:
+        return delete_model_version(db, model_mode, version)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ModelConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Model deletion failed: {exc}") from exc
 
 
 @app.get("/ingestion/profiles")

@@ -585,6 +585,30 @@ class TestClosedLoopRetraining:
                 },
             )
         )
+        seed.add(
+            MeterFeatureSnapshot(
+                run_id="run_int_fp",
+                meter_id="INT-FP-01",
+                detected_mode="interval_3phase",
+                features_json={
+                    "zero_load_ratio": 0.01,
+                    "max_step_spike": 1.0,
+                    "mean_neutral_imbalance": 0.2,
+                    "max_phase_spread": 1.5,
+                    "recurring_flatline_hours": 0.0,
+                    "step_spike_count": 0,
+                },
+            )
+        )
+        from backend.db import MeterTicketFeedback
+        seed.add(
+            MeterTicketFeedback(
+                meter_id="INT-FP-01",
+                run_id="run_int_fp",
+                risk_score=72.0,
+                feedback_label="False Positive",
+            )
+        )
         seed.commit()
         seed.close()
 
@@ -597,6 +621,8 @@ class TestClosedLoopRetraining:
 
         monkeypatch.setattr(retrain_mod, "MODELS_DIR", tmp_path / "models")
         monkeypatch.setattr(retrain_mod.settings, "r2_bucket_name", "")
+        monkeypatch.setenv("METERMIND_MIN_RETRAIN_FALSE_POSITIVES", "0")
+        monkeypatch.setenv("METERMIND_MIN_RETRAIN_THEFT", "1")
         app.dependency_overrides[get_db] = _override_get_db
         try:
             client = TestClient(app)
@@ -613,13 +639,13 @@ class TestClosedLoopRetraining:
             )
             assert fb.status_code == 200
 
-            # Status reports 0 Daily, 1 Interval ready
+            # Status reports 0 Daily, 2 Interval ready (1 Theft + 1 FP)
             st_resp = client.get("/model/feedback-status")
             assert st_resp.status_code == 200
             st_json = st_resp.json()
             assert st_json["ready_daily_feedback"] == 0
-            assert st_json["ready_interval_feedback"] == 1
-            assert st_json["total_ready_feedback"] == 1
+            assert st_json["ready_interval_feedback"] == 2
+            assert st_json["total_ready_feedback"] == 2
 
             # Retrain automatically picks interval_3phase
             ret = client.post("/model/retrain")
@@ -627,7 +653,7 @@ class TestClosedLoopRetraining:
             ret_json = ret.json()
             assert ret_json["retrained_modes"] == ["interval_3phase"]
             assert ret_json["model_version"] == "interval_changeover_v1.1"
-            assert ret_json["feedback_samples_used"] == 1
+            assert ret_json["feedback_samples_used"] == 2
             assert get_interval_model_info()["model_version"] == "interval_changeover_v1.1"
 
             # Training run recorded in DB
@@ -846,6 +872,8 @@ class TestSmartIngestionGatekeeper:
         client, TestingSession, app, test_engine = self._make_isolated_client(tmp_path, monkeypatch)
         monkeypatch.setattr(retrain_mod, "MODELS_DIR", tmp_path / "models")
         monkeypatch.setattr(retrain_mod.settings, "r2_bucket_name", "")
+        monkeypatch.setenv("METERMIND_MIN_RETRAIN_FALSE_POSITIVES", "0")
+        monkeypatch.setenv("METERMIND_MIN_RETRAIN_THEFT", "1")
         try:
             csv_data = (
                 "meter_id,timestamp,Vavg,Iavg,Int-kWh-I\n"
@@ -864,6 +892,27 @@ class TestSmartIngestionGatekeeper:
                 json={"meter_id": mid, "raise_ticket": True, "feedback_label": "Booked as Theft"},
             )
             assert fb.status_code == 200
+
+            from backend.db import MeterFeatureSnapshot as _MFS, MeterTicketFeedback as _MTF
+            s_db = TestingSession()
+            s_db.add(
+                _MFS(
+                    run_id="sp_fp",
+                    meter_id="SP-FP-01",
+                    detected_mode="interval_3phase",
+                    features_json={
+                        "zero_load_ratio": 0.0,
+                        "max_step_spike": 0.5,
+                        "mean_neutral_imbalance": 0.1,
+                        "max_phase_spread": 0.0,
+                        "recurring_flatline_hours": 0.0,
+                        "step_spike_count": 0,
+                    },
+                )
+            )
+            s_db.add(_MTF(meter_id="SP-FP-01", run_id="sp_fp", risk_score=50.0, feedback_label="False Positive"))
+            s_db.commit()
+            s_db.close()
 
             ret = client.post("/model/retrain")
             assert ret.status_code == 200
@@ -1034,9 +1083,16 @@ class TestProductionDurability:
                 raise FileNotFoundError(f"Missing {key}")
             return fake_bucket[key]
 
+        def _fake_delete(key: str, _backend: str) -> tuple[bool, str]:
+            if key in fake_bucket:
+                del fake_bucket[key]
+                return True, "deleted_from_remote"
+            return True, "already_missing_remote"
+
         monkeypatch.setattr(retrain_mod, "MODELS_DIR", tmp_path / "models")
         monkeypatch.setattr(retrain_mod, "upload_model_bytes", _fake_upload)
         monkeypatch.setattr(retrain_mod, "download_model_bytes", _fake_download)
+        monkeypatch.setattr(retrain_mod, "delete_model_object", _fake_delete)
         monkeypatch.setattr(main_mod.settings, "r2_endpoint_url", "https://s3.eu-central-003.backblazeb2.com")
         monkeypatch.setattr(main_mod.settings, "r2_access_key_id", "test-key")
         monkeypatch.setattr(main_mod.settings, "r2_secret_access_key", "test-secret")
@@ -1051,6 +1107,8 @@ class TestProductionDurability:
         from backend.db import ConsumerRisk, MeterFeatureSnapshot, ModelArtifact
 
         client, TestingSession, app, test_engine, fake_bucket = self._make_isolated_env(tmp_path, monkeypatch)
+        monkeypatch.setenv("METERMIND_MIN_RETRAIN_FALSE_POSITIVES", "0")
+        monkeypatch.setenv("METERMIND_MIN_RETRAIN_THEFT", "1")
         try:
             seed = TestingSession()
             seed.add(
@@ -1082,6 +1140,23 @@ class TestProductionDurability:
                     },
                 )
             )
+            from backend.db import MeterTicketFeedback as _MTF1
+            seed.add(
+                MeterFeatureSnapshot(
+                    run_id="r1_fp",
+                    meter_id="INT-DUR-FP",
+                    detected_mode="interval_3phase",
+                    features_json={
+                        "zero_load_ratio": 0.01,
+                        "max_step_spike": 1.0,
+                        "mean_neutral_imbalance": 0.2,
+                        "max_phase_spread": 1.5,
+                        "recurring_flatline_hours": 0.0,
+                        "step_spike_count": 0,
+                    },
+                )
+            )
+            seed.add(_MTF1(meter_id="INT-DUR-FP", run_id="r1_fp", risk_score=50.0, feedback_label="False Positive"))
             seed.commit()
             seed.close()
 
@@ -1123,6 +1198,8 @@ class TestProductionDurability:
         from backend.db import ModelArtifact
 
         client, TestingSession, app, test_engine, fake_bucket = self._make_isolated_env(tmp_path, monkeypatch)
+        monkeypatch.setenv("METERMIND_MIN_RETRAIN_FALSE_POSITIVES", "0")
+        monkeypatch.setenv("METERMIND_MIN_RETRAIN_THEFT", "1")
         try:
             key = "models/interval_3phase/interval_changeover_v1.9.joblib"
             fake_bucket[key] = b"corrupted-bytes"
@@ -1155,6 +1232,8 @@ class TestProductionDurability:
         from backend.db import ConsumerRisk, MeterFeatureSnapshot, ModelArtifact
 
         client, TestingSession, app, test_engine, _ = self._make_isolated_env(tmp_path, monkeypatch)
+        monkeypatch.setenv("METERMIND_MIN_RETRAIN_FALSE_POSITIVES", "0")
+        monkeypatch.setenv("METERMIND_MIN_RETRAIN_THEFT", "1")
         try:
             seed = TestingSession()
             seed.add(
@@ -1186,6 +1265,23 @@ class TestProductionDurability:
                     },
                 )
             )
+            from backend.db import MeterTicketFeedback as _MTF2
+            seed.add(
+                MeterFeatureSnapshot(
+                    run_id="rr1_fp",
+                    meter_id="INT-RB-FP",
+                    detected_mode="interval_3phase",
+                    features_json={
+                        "zero_load_ratio": 0.01,
+                        "max_step_spike": 1.0,
+                        "mean_neutral_imbalance": 0.2,
+                        "max_phase_spread": 1.5,
+                        "recurring_flatline_hours": 0.0,
+                        "step_spike_count": 0,
+                    },
+                )
+            )
+            seed.add(_MTF2(meter_id="INT-RB-FP", run_id="rr1_fp", risk_score=50.0, feedback_label="False Positive"))
             seed.commit()
             seed.close()
 
@@ -1243,6 +1339,8 @@ class TestProductionDurability:
         from backend.db import ConsumerRisk
 
         client, TestingSession, app, test_engine, _ = self._make_isolated_env(tmp_path, monkeypatch)
+        monkeypatch.setenv("METERMIND_MIN_RETRAIN_FALSE_POSITIVES", "0")
+        monkeypatch.setenv("METERMIND_MIN_RETRAIN_THEFT", "1")
         try:
             seed = TestingSession()
             seed.add(
@@ -1306,4 +1404,190 @@ class TestProductionDurability:
             assert ok_del.status_code == 404
         finally:
             app.dependency_overrides.clear()
+            test_engine.dispose()
+
+
+class TestCumulativeRealOnlyAndProtectedDelete:
+    def _seed_interval_feedback(self, Session, fp_count: int, theft_count: int, offset: int = 0):
+        from backend.db import MeterFeatureSnapshot, MeterTicketFeedback
+
+        db = Session()
+        for i in range(fp_count):
+            mid = f"FP-{offset + i:03d}"
+            db.add(
+                MeterFeatureSnapshot(
+                    run_id=f"r_fp_{offset + i}",
+                    meter_id=mid,
+                    detected_mode="interval_3phase",
+                    features_json={
+                        "zero_load_ratio": 0.01 + (i % 5) * 0.01,
+                        "max_step_spike": 1.2 + (i % 4) * 0.3,
+                        "mean_neutral_imbalance": 0.3 + (i % 3) * 0.2,
+                        "max_phase_spread": 2.0 + (i % 5) * 0.5,
+                        "recurring_flatline_hours": 0.5,
+                        "step_spike_count": 1,
+                    },
+                )
+            )
+            db.add(
+                MeterTicketFeedback(
+                    meter_id=mid,
+                    run_id=f"r_fp_{offset + i}",
+                    risk_score=72.0,
+                    feedback_label="False Positive",
+                )
+            )
+        for i in range(theft_count):
+            mid = f"TH-{offset + i:03d}"
+            db.add(
+                MeterFeatureSnapshot(
+                    run_id=f"r_th_{offset + i}",
+                    meter_id=mid,
+                    detected_mode="interval_3phase",
+                    features_json={
+                        "zero_load_ratio": 0.72 + (i % 4) * 0.05,
+                        "max_step_spike": 9.5 + (i % 3) * 1.2,
+                        "mean_neutral_imbalance": 4.2 + (i % 3) * 0.8,
+                        "max_phase_spread": 14.0 + (i % 4) * 2.0,
+                        "recurring_flatline_hours": 24.0 + i * 2.0,
+                        "step_spike_count": 8 + (i % 4),
+                    },
+                )
+            )
+            db.add(
+                MeterTicketFeedback(
+                    meter_id=mid,
+                    run_id=f"r_th_{offset + i}",
+                    risk_score=91.0,
+                    feedback_label="Booked as Theft",
+                )
+            )
+        db.commit()
+        db.close()
+
+    def test_asymmetric_gate_cumulative_replay_zero_synthetic_and_protected_delete(self, tmp_path, monkeypatch):
+        from backend.core.ml_scoring import clear_interval_model, get_interval_model_info
+        from backend.db import AnalysisRun, ModelArtifact
+        import backend.retrain as retrain_mod
+
+        helper = TestProductionDurability()
+        client, TestingSession, app, test_engine, fake_bucket = helper._make_isolated_env(tmp_path, monkeypatch)
+        try:
+            # 1. Seed 14 FP / 10 Theft -> BLOCKED (need 15 FP)
+            self._seed_interval_feedback(TestingSession, fp_count=14, theft_count=10, offset=0)
+            r_blk1 = client.post("/model/retrain")
+            assert r_blk1.status_code == 400
+            assert "15 False Positives and 10 Confirmed Theft" in r_blk1.json()["detail"]
+
+            # 2. Add 1 more FP -> 15 FP / 10 Theft -> ALLOWED, base_rows == 0 (zero synthetic!)
+            self._seed_interval_feedback(TestingSession, fp_count=1, theft_count=0, offset=100)
+            r1 = client.post("/model/retrain")
+            assert r1.status_code == 200
+            d1 = r1.json()
+            assert d1["model_version"] == "interval_changeover_v1.1"
+            assert d1["base_rows"] == 0
+            assert d1["previous_feedback_rows"] == 0
+            assert d1["new_feedback_rows"] == 25
+            assert d1["total_false_positive_count"] == 15
+            assert d1["total_theft_count"] == 10
+            assert d1["training_samples_total"] == 25
+
+            # 3. Add 2 FP + 1 Theft -> cumulative replay uses ALL 28 real rows!
+            self._seed_interval_feedback(TestingSession, fp_count=2, theft_count=1, offset=200)
+            r2 = client.post("/model/retrain")
+            assert r2.status_code == 200
+            d2 = r2.json()
+            assert d2["model_version"] == "interval_changeover_v1.2"
+            assert d2["base_rows"] == 0
+            assert d2["previous_feedback_rows"] == 25
+            assert d2["new_feedback_rows"] == 3
+            assert d2["training_samples_total"] == 28
+
+            # 4. Original baseline models seeded with is_original=True
+            hist = client.get("/model/history").json()["history"]
+            orig_daily = [h for h in hist if h["version"] == "supervised_v1"][0]
+            orig_int = [h for h in hist if h["version"] == "base_interval_v1"][0]
+            assert orig_daily["is_original"] is True
+            assert orig_int["is_original"] is True
+
+            # 5. Add historical AnalysisRun to verify delete doesn't break past runs
+            db = TestingSession()
+            db.add(
+                AnalysisRun(
+                    run_id="hist_run_01",
+                    filename="past.xlsx",
+                    detected_mode="interval_3phase",
+                    meter_count=1,
+                    high_risk_count=1,
+                    medium_risk_count=0,
+                    low_risk_count=0,
+                    total_rows=10,
+                    dropped_rows=0,
+                    storage_path="",
+                )
+            )
+            db.commit()
+            db.close()
+
+            # 6. DELETE protections:
+            #    - original -> 403
+            d_orig = client.delete("/model/daily_energy/supervised_v1")
+            assert d_orig.status_code == 403
+            d_orig_int = client.delete("/model/interval_3phase/base_interval_v1")
+            assert d_orig_int.status_code == 403
+            #    - active non-original -> 409
+            d_act = client.delete("/model/interval_3phase/interval_changeover_v1.2")
+            assert d_act.status_code == 409
+            #    - unknown -> 404
+            d_404 = client.delete("/model/interval_3phase/interval_changeover_v9.9")
+            assert d_404.status_code == 404
+            #    - auth enforced -> 401
+            monkeypatch.setenv("METERMIND_API_KEY", "del-secret")
+            assert client.delete("/model/interval_3phase/interval_changeover_v1.1").status_code == 401
+            monkeypatch.delenv("METERMIND_API_KEY", raising=False)
+
+            # 7. Bi-directional switch: v1.2 -> base_interval_v1 -> v1.2
+            assert client.post(
+                "/model/rollback", json={"model_mode": "interval_3phase", "version": "base_interval_v1"}
+            ).status_code == 200
+            assert get_interval_model_info()["model_version"] is None
+            assert client.post(
+                "/model/rollback", json={"model_mode": "interval_3phase", "version": "interval_changeover_v1.2"}
+            ).status_code == 200
+            assert get_interval_model_info()["model_version"] == "interval_changeover_v1.2"
+
+            # 8. Delete inactive faulty v1.1 -> 200, DB row + B2 object deleted, past AnalysisRun intact
+            b2_key = "models/interval_3phase/interval_changeover_v1.1.joblib"
+            assert b2_key in fake_bucket
+            d_ok = client.delete("/model/interval_3phase/interval_changeover_v1.1")
+            assert d_ok.status_code == 200
+            assert d_ok.json()["deleted"] is True
+            assert b2_key not in fake_bucket
+
+            db = TestingSession()
+            assert db.query(ModelArtifact).filter(ModelArtifact.version == "interval_changeover_v1.1").first() is None
+            assert db.query(AnalysisRun).filter(AnalysisRun.run_id == "hist_run_01").first() is not None
+            db.close()
+
+            # 9. Verify 15 FP / 9 Theft is also blocked when tested directly
+            retrain_mod.seed_original_models(TestingSession())
+        finally:
+            app.dependency_overrides.clear()
+            clear_interval_model()
+            test_engine.dispose()
+
+    def test_gate_blocks_15fp_9theft(self, tmp_path, monkeypatch):
+        from backend.core.ml_scoring import clear_interval_model
+
+        helper = TestProductionDurability()
+        client, TestingSession, app, test_engine, _ = helper._make_isolated_env(tmp_path, monkeypatch)
+        try:
+            self._seed_interval_feedback(TestingSession, fp_count=15, theft_count=9, offset=500)
+            r_blk = client.post("/model/retrain")
+            assert r_blk.status_code == 400
+            assert "15 False Positives and 10 Confirmed Theft" in r_blk.json()["detail"]
+            assert "(currently 15 / 9)" in r_blk.json()["detail"]
+        finally:
+            app.dependency_overrides.clear()
+            clear_interval_model()
             test_engine.dispose()
