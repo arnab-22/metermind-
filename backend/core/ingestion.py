@@ -13,8 +13,11 @@ from __future__ import annotations
 
 import hashlib
 import io
+import logging
 import math
 import re
+import tempfile
+import time
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Literal, Union
@@ -22,6 +25,10 @@ from typing import Any, Literal, Union
 import pandera.polars as pa
 import polars as pl
 from rapidfuzz import fuzz
+
+from backend.config import settings
+
+logger = logging.getLogger(__name__)
 
 ModeType = Literal["interval_3phase", "daily_energy"]
 DecisionType = Literal["accept", "confirm_mapping", "reject"]
@@ -182,73 +189,271 @@ def _is_kwh_column(raw_header: str) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# File Loading
+# File Loading (Low-RAM Single-Pass Calamine + Read-Only OpenPyXL Fallback)
 # ---------------------------------------------------------------------------
-def _read_excel_fallback_openpyxl(data: bytes) -> pl.DataFrame:
+def _deduplicate_headers(raw_headers: list[Any]) -> list[str]:
+    """Trim header names, fill blanks, and disambiguate duplicates cleanly."""
+    seen: dict[str, int] = {}
+    out: list[str] = []
+    for i, h in enumerate(raw_headers):
+        base = str(h).strip() if h is not None and str(h).strip() != "" else f"col_{i}"
+        count = seen.get(base, 0) + 1
+        seen[base] = count
+        out.append(base if count == 1 else f"{base}_{count}")
+    return out
+
+
+def _score_preview_row(row_vals: list[Any]) -> int:
+    """Score a candidate header row by matching known meter schema aliases/tokens."""
+    non_empty = [str(v).strip() for v in row_vals if v is not None and str(v).strip() != ""]
+    if len(non_empty) < 2:
+        return 0
+    # Penalize banner rows that have only 1-2 long text cells
+    avg_len = sum(len(s) for s in non_empty) / len(non_empty)
+    if avg_len > 45:
+        return 0
+
+    all_aliases: set[str] = set()
+    for aliases in _EXACT_ALIASES.values():
+        for a in aliases:
+            all_aliases.add(normalize_header(a))
+
+    hits = 0
+    for cell in non_empty:
+        norm = normalize_header(cell)
+        if not norm:
+            continue
+        if norm in all_aliases:
+            hits += 3
+        elif any(tok in norm for tok in ("meter", "date", "time", "volt", "curr", "kwh", "kvah", "pf")):
+            hits += 1
+    return hits
+
+
+def _detect_best_sheet_and_header_calamine(
+    path: Path,
+    sheet_names: list[str],
+    preview_rows: int,
+) -> tuple[str, int]:
+    """Preview only the top N rows of candidate sheets to find best sheet & header_row index."""
+    best_sheet = sheet_names[0]
+    best_header_row = 0
+    best_score = -1
+
+    peek_cap = max(1, settings.max_excel_sheets_peek)
+    if len(sheet_names) > peek_cap:
+        logger.warning(
+            "Workbook '%s' has %d sheets; peeking only the first %d.",
+            path.name,
+            len(sheet_names),
+            peek_cap,
+        )
+
+    for sheet in sheet_names[:peek_cap]:
+        try:
+            prev = pl.read_excel(
+                path,
+                sheet_name=sheet,
+                engine="calamine",
+                has_header=False,
+                read_options={"n_rows": preview_rows},
+                infer_schema_length=0,
+                drop_empty_rows=False,
+                raise_if_empty=False,
+            )
+        except Exception:
+            continue
+        if prev.height == 0 or prev.width == 0:
+            continue
+
+        for r_idx in range(prev.height):
+            vals = list(prev.row(r_idx))
+            sc = _score_preview_row(vals)
+            if sc > best_score:
+                best_score = sc
+                best_sheet = sheet
+                best_header_row = r_idx
+
+    return best_sheet, best_header_row
+
+
+def _read_excel_calamine_with_meta(path: Path) -> tuple[pl.DataFrame, str]:
+    """Discover sheets, preview top rows, and read ONLY the target sheet once via calamine."""
+    import fastexcel
+
+    reader = fastexcel.read_excel(path)
+    sheet_names = list(reader.sheet_names)
+    if not sheet_names:
+        raise ValueError("Excel workbook contains no worksheets.")
+
+    preview_rows = max(5, settings.excel_preview_rows)
+    target_sheet, header_row = _detect_best_sheet_and_header_calamine(
+        path, sheet_names, preview_rows
+    )
+
+    # Single full read of ONLY the target sheet with safe string inference
+    df = pl.read_excel(
+        path,
+        sheet_name=target_sheet,
+        engine="calamine",
+        has_header=True,
+        read_options={"header_row": header_row},
+        infer_schema_length=0,
+    )
+    df = df.rename(dict(zip(df.columns, _deduplicate_headers(df.columns))))
+    return df, "calamine"
+
+
+def _format_excel_cell(val: Any) -> str | None:
+    if val is None or val == "":
+        return None
+    if isinstance(val, datetime):
+        return val.strftime("%Y-%m-%d %H:%M:%S")
+    if isinstance(val, date):
+        return datetime(val.year, val.month, val.day).strftime("%Y-%m-%d %H:%M:%S")
+    return str(val)
+
+
+def _read_excel_fallback_openpyxl(source: Union[bytes, Path]) -> pl.DataFrame:
+    """Fallback streaming read-only Excel reader using openpyxl."""
     import openpyxl
 
-    wb = openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+    if isinstance(source, Path) and source.suffix.lower() == ".xls":
+        raise ValueError(
+            "Legacy binary .xls format is not supported by the openpyxl fallback. "
+            "Please re-save the file as .xlsx or .csv and re-upload."
+        )
+
+    wb = openpyxl.load_workbook(
+        io.BytesIO(source) if isinstance(source, bytes) else str(source),
+        read_only=True,
+        data_only=True,
+    )
     try:
-        ws = wb.active
-        if ws is None:
-            raise ValueError("Excel workbook contains no active worksheet.")
+        peek_cap = max(1, settings.max_excel_sheets_peek)
+        all_names = list(wb.sheetnames)
+        if len(all_names) > peek_cap:
+            logger.warning(
+                "openpyxl fallback: workbook has %d sheets; peeking only the first %d.",
+                len(all_names),
+                peek_cap,
+            )
+
+        # Skip non-worksheet tabs (e.g., chartsheets) safely
+        worksheet_names = [
+            name for name in all_names if hasattr(wb[name], "iter_rows")
+        ][:peek_cap]
+        if not worksheet_names:
+            raise ValueError("Excel workbook contains no readable worksheets.")
+
+        # Preview top rows of each sheet to select target sheet and header row
+        preview_rows = max(5, settings.excel_preview_rows)
+        best_sheet = worksheet_names[0]
+        best_header_row = 0
+        best_score = -1
+
+        for sname in worksheet_names:
+            ws_prev = wb[sname]
+            if hasattr(ws_prev, "reset_dimensions"):
+                try:
+                    ws_prev.reset_dimensions()
+                except Exception:
+                    pass
+            for r_idx, row in enumerate(ws_prev.iter_rows(values_only=True)):
+                if r_idx >= preview_rows:
+                    break
+                if row is None:
+                    continue
+                sc = _score_preview_row(list(row))
+                if sc > best_score:
+                    best_score = sc
+                    best_sheet = sname
+                    best_header_row = r_idx
+
+        ws = wb[best_sheet]
+        if hasattr(ws, "reset_dimensions"):
+            try:
+                ws.reset_dimensions()
+            except Exception:
+                pass
         rows_iter = ws.iter_rows(values_only=True)
-        try:
-            header_row = next(rows_iter)
-        except StopIteration:
+        header_row = None
+        for r_idx, row in enumerate(rows_iter):
+            if r_idx == best_header_row:
+                header_row = row
+                break
+        if header_row is None:
             return pl.DataFrame()
 
-        headers = [
-            str(h).strip() if h is not None and str(h).strip() != "" else f"col_{i}"
-            for i, h in enumerate(header_row)
-        ]
-        records: list[dict[str, str | None]] = []
+        headers = _deduplicate_headers(list(header_row))
+        col_data: dict[str, list[str | None]] = {h: [] for h in headers}
         for row in rows_iter:
             if row is None or all(v is None for v in row):
                 continue
-            record: dict[str, str | None] = {}
             for i, col_name in enumerate(headers):
                 val = row[i] if i < len(row) else None
-                record[col_name] = None if val is None else str(val)
-            records.append(record)
+                col_data[col_name].append(_format_excel_cell(val))
 
-        if not records:
+        if not col_data[headers[0]]:
             return pl.DataFrame(schema={h: pl.Utf8 for h in headers})
-        return pl.DataFrame(records, schema={h: pl.Utf8 for h in headers})
+        return pl.DataFrame(col_data, schema={h: pl.Utf8 for h in headers})
     finally:
         wb.close()
 
 
-def load_dataframe(source: Union[bytes, str, Path], filename: str | None = None) -> pl.DataFrame:
-    """Load an .xlsx, .xls, or .csv file into a Polars DataFrame safely."""
+def load_dataframe_with_meta(
+    source: Union[bytes, str, Path],
+    filename: str | None = None,
+) -> tuple[pl.DataFrame, dict[str, Any]]:
+    """Load an .xlsx, .xls, or .csv file into Polars and return (df, loader_meta)."""
+    t0 = time.perf_counter()
+    tmp_path: Path | None = None
+
     if isinstance(source, (str, Path)):
         path = Path(source)
         if not path.exists():
             raise ValueError(f"File not found: {path}")
-        raw_bytes = path.read_bytes()
+        if path.stat().st_size == 0:
+            raise ValueError("Uploaded file is empty.")
         name = filename or path.name
+        ext = Path(name).suffix.lower() or path.suffix.lower()
+        read_path = path
     elif isinstance(source, bytes):
-        raw_bytes = source
+        if not source or len(source.strip()) == 0:
+            raise ValueError("Uploaded file is empty.")
         name = filename or ""
+        ext = Path(name).suffix.lower()
+        if not ext:
+            ext = ".xlsx" if source[:2] == b"PK" else ".csv"
+        fd, tmp_name = tempfile.mkstemp(suffix=ext)
+        tmp_path = Path(tmp_name)
+        with io.open(fd, "wb") as tf:
+            tf.write(source)
+        read_path = tmp_path
     else:
         raise ValueError("Source must be bytes, str, or Path.")
 
-    if not raw_bytes or len(raw_bytes.strip()) == 0:
-        raise ValueError("Uploaded file is empty.")
-
-    ext = Path(name).suffix.lower()
-    if not ext:
-        ext = ".xlsx" if raw_bytes[:2] == b"PK" else ".csv"
-
+    engine_used = "csv"
     try:
         if ext in {".xlsx", ".xls"}:
             try:
-                df = pl.read_excel(io.BytesIO(raw_bytes), engine="calamine", infer_schema_length=0)
-            except Exception:
-                df = _read_excel_fallback_openpyxl(raw_bytes)
+                df, engine_used = _read_excel_calamine_with_meta(read_path)
+            except Exception as exc:
+                logger.warning(
+                    "fastexcel/calamine failed for '%s' (%s); falling back to read-only openpyxl.",
+                    name or read_path.name,
+                    exc,
+                )
+                df = _read_excel_fallback_openpyxl(read_path)
+                engine_used = "openpyxl_fallback"
         elif ext == ".csv":
             try:
-                df = pl.read_csv(io.BytesIO(raw_bytes), infer_schema_length=0, ignore_errors=True)
+                try:
+                    df = pl.read_csv(read_path, infer_schema_length=0, ignore_errors=True, encoding="utf8")
+                except Exception:
+                    df = pl.read_csv(read_path, infer_schema_length=0, ignore_errors=True, encoding="utf8-lossy")
+                df = df.rename(dict(zip(df.columns, _deduplicate_headers(df.columns))))
+                engine_used = "csv"
             except Exception as exc:
                 raise ValueError(f"Failed to parse CSV file: {exc}") from exc
         else:
@@ -257,11 +462,32 @@ def load_dataframe(source: Union[bytes, str, Path], filename: str | None = None)
         raise
     except Exception as exc:
         raise ValueError(f"Failed to read file '{name}': {exc}") from exc
+    finally:
+        if tmp_path is not None and tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
 
     if df.height == 0 or df.width == 0:
         raise ValueError("Uploaded file contains no data rows.")
 
-    return df.rename({c: str(c).strip() for c in df.columns})
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    logger.info(
+        "ingestion_parse engine=%s rows=%d cols=%d duration_ms=%.2f file=%s",
+        engine_used,
+        df.height,
+        df.width,
+        elapsed_ms,
+        name or read_path.name,
+    )
+    return df, {"excel_engine_used": engine_used, "parse_duration_ms": elapsed_ms}
+
+
+def load_dataframe(source: Union[bytes, str, Path], filename: str | None = None) -> pl.DataFrame:
+    """Load an .xlsx, .xls, or .csv file into a Polars DataFrame safely."""
+    df, _ = load_dataframe_with_meta(source, filename=filename)
+    return df
 
 
 # ---------------------------------------------------------------------------
@@ -722,7 +948,7 @@ def run_smart_ingestion(
     override_mapping: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Run all 4 stages and return routing decision, standardized DF, and ingestion_report."""
-    raw_df = load_dataframe(source, filename=filename)
+    raw_df, loader_meta = load_dataframe_with_meta(source, filename=filename)
     headers = list(raw_df.columns)
     header_sig = compute_header_signature(headers)
 
@@ -741,6 +967,8 @@ def run_smart_ingestion(
         "decision": decision,
         "header_signature": header_sig,
         "profile_used": used_profile,
+        "excel_engine_used": loader_meta.get("excel_engine_used"),
+        "parse_duration_ms": loader_meta.get("parse_duration_ms"),
         "score_breakdown": fp_meta.get("breakdown", {}),
         "notes": fp_meta.get("notes", []),
         "mapped_columns": {raw: canon for canon, raw in mapping.items()},

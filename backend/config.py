@@ -27,6 +27,10 @@ class Settings(BaseSettings):
     min_retrain_false_positives: int = 15
     min_retrain_theft: int = 10
 
+    max_upload_mb: int = 25
+    max_excel_sheets_peek: int = 10
+    excel_preview_rows: int = 50
+
     cors_origins: list[str] = ["*"]
 
     @property

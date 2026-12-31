@@ -61,6 +61,8 @@ def _format_http_error(resp: requests.Response) -> str:
             return f"Conflict (409): {resp.json().get('detail', 'Cannot delete active model.')}"
         except Exception:
             return "Conflict (409): Cannot delete active model."
+    if resp.status_code == 413:
+        return "File too large (413): Upload exceeds the server's maximum allowed file size limit."
     try:
         return resp.json().get("detail", resp.text)
     except Exception:
