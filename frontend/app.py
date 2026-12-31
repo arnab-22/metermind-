@@ -112,62 +112,259 @@ st.markdown(
         max-width: 100% !important;
     }
 
-    /* Sidebar brand */
+    /* ---------------------------------------------------------------------
+       Minimal Linear-Style Light Mode Sidebar (Streamlit 1.56.0)
+       --------------------------------------------------------------------- */
+    section[data-testid="stSidebar"] {
+        background-color: #ffffff !important;
+        border-right: 1px solid #e2e8f0 !important;
+        box-shadow: none !important;
+        min-width: 248px !important;
+        width: 252px !important;
+    }
+    section[data-testid="stSidebar"] > div:first-child {
+        background-color: #ffffff !important;
+        display: flex !important;
+        flex-direction: column !important;
+        height: 100vh !important;
+    }
+    section[data-testid="stSidebar"] div[data-testid="stSidebarContent"] {
+        display: flex !important;
+        flex-direction: column !important;
+        flex: 1 1 auto !important;
+        min-height: 0 !important;
+        overflow-y: auto !important;
+    }
+    section[data-testid="stSidebar"] div[data-testid="stSidebarUserContent"] {
+        display: flex !important;
+        flex-direction: column !important;
+        flex: 1 1 auto !important;
+        padding: 0.75rem 1rem 0 1rem !important;
+    }
+    section[data-testid="stSidebar"] div[data-testid="stSidebarUserContent"] > div[data-testid="stVerticalBlock"] {
+        display: flex !important;
+        flex-direction: column !important;
+        flex: 1 1 auto !important;
+        gap: 0.25rem !important;
+    }
+    /* Push the last block (system footer wrapper) to bottom edge */
+    section[data-testid="stSidebar"] div[data-testid="stSidebarUserContent"] > div[data-testid="stVerticalBlock"] > div.stElementContainer:has(.mm-sidebar-footer) {
+        margin-top: auto !important;
+        margin-left: -1rem !important;
+        margin-right: -1rem !important;
+        width: calc(100% + 2rem) !important;
+    }
+
+    /* Borderless top brand lockup */
     .mm-side-brand {
-        padding: 0.75rem 0.65rem;
-        border-radius: 10px;
-        background: var(--mm-surface);
-        border: 1px solid var(--mm-border);
-        margin-bottom: 1rem;
-    }
-    .mm-side-title {
-        font-size: 1.35rem;
-        font-weight: 800;
-        color: var(--mm-accent);
-        letter-spacing: -0.02em;
-        line-height: 1.15;
-    }
-    .mm-side-sub {
-        font-size: 0.78rem;
-        color: var(--mm-muted);
-        margin-top: 0.2rem;
-    }
-
-    /* Sidebar nav buttons */
-    section[data-testid="stSidebar"] div.stButton > button {
-        width: 100%;
-        justify-content: flex-start;
-        text-align: left;
-        border-radius: 8px;
-        border: 1px solid var(--mm-border);
-        padding: 0.55rem 0.8rem;
-        font-weight: 600;
-        margin-bottom: 0.25rem;
-        transition: all 0.15s ease;
-    }
-
-    /* Status card at bottom of sidebar */
-    .mm-status-card {
-        margin-top: 0.75rem;
-        padding: 0.7rem 0.75rem;
-        border-radius: 10px;
-        background: var(--mm-surface);
-        border: 1px solid var(--mm-border);
-        font-size: 0.78rem;
-        line-height: 1.45;
-    }
-    .mm-status-row {
         display: flex;
         align-items: center;
-        gap: 0.4rem;
-        margin-top: 0.25rem;
-        color: var(--mm-text);
+        gap: 10px;
+        padding: 0.25rem 0.15rem 0 0.15rem;
+        margin: 0;
+        border: none;
+        background: transparent;
+    }
+    .mm-side-logo-box {
+        width: 32px;
+        height: 32px;
+        border-radius: 8px;
+        background: #1e3a8a;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        flex-shrink: 0;
+    }
+    .mm-side-title {
+        font-size: 18.5px;
+        font-weight: 700;
+        color: #0f172a;
+        letter-spacing: -0.02em;
+        line-height: 1.1;
+    }
+
+    /* Section eyebrow */
+    .mm-side-eyebrow {
+        margin-top: 26px;
+        margin-bottom: 6px;
+        padding-left: 8px;
+        font-size: 11px;
+        font-weight: 600;
+        letter-spacing: 0.06em;
+        text-transform: uppercase;
+        color: #64748b;
+    }
+
+    /* Navigation buttons (scoped via Streamlit 1.56 .st-key-* wrappers) */
+    section[data-testid="stSidebar"] .st-key-nav_dashboard,
+    section[data-testid="stSidebar"] .st-key-nav_analysis,
+    section[data-testid="stSidebar"] .st-key-nav_batch_history,
+    section[data-testid="stSidebar"] .st-key-nav_tickets_feedback {
+        margin-bottom: 2px !important;
+    }
+    section[data-testid="stSidebar"] .st-key-nav_dashboard button,
+    section[data-testid="stSidebar"] .st-key-nav_analysis button,
+    section[data-testid="stSidebar"] .st-key-nav_batch_history button,
+    section[data-testid="stSidebar"] .st-key-nav_tickets_feedback button {
+        width: 100% !important;
+        height: 38px !important;
+        min-height: 38px !important;
+        padding: 0 10px !important;
+        border: none !important;
+        border-radius: 8px !important;
+        box-shadow: none !important;
+        display: flex !important;
+        align-items: center !important;
+        justify-content: flex-start !important;
+        gap: 10px !important;
+        text-align: left !important;
+        font-size: 14px !important;
+        line-height: 1 !important;
+        transition: background-color 0.14s ease, color 0.14s ease !important;
+    }
+    section[data-testid="stSidebar"] .st-key-nav_dashboard button > div,
+    section[data-testid="stSidebar"] .st-key-nav_analysis button > div,
+    section[data-testid="stSidebar"] .st-key-nav_batch_history button > div,
+    section[data-testid="stSidebar"] .st-key-nav_tickets_feedback button > div {
+        display: flex !important;
+        align-items: center !important;
+        justify-content: flex-start !important;
+        margin: 0 !important;
+    }
+    section[data-testid="stSidebar"] .st-key-nav_dashboard button p,
+    section[data-testid="stSidebar"] .st-key-nav_analysis button p,
+    section[data-testid="stSidebar"] .st-key-nav_batch_history button p,
+    section[data-testid="stSidebar"] .st-key-nav_tickets_feedback button p {
+        font-size: 14px !important;
+        margin: 0 !important;
+        white-space: nowrap !important;
+    }
+
+    /* Inactive state */
+    section[data-testid="stSidebar"] .st-key-nav_dashboard button[kind="secondary"],
+    section[data-testid="stSidebar"] .st-key-nav_analysis button[kind="secondary"],
+    section[data-testid="stSidebar"] .st-key-nav_batch_history button[kind="secondary"],
+    section[data-testid="stSidebar"] .st-key-nav_tickets_feedback button[kind="secondary"] {
+        background: transparent !important;
+        color: #334155 !important;
+        font-weight: 500 !important;
+    }
+    section[data-testid="stSidebar"] .st-key-nav_dashboard button[kind="secondary"]:hover,
+    section[data-testid="stSidebar"] .st-key-nav_analysis button[kind="secondary"]:hover,
+    section[data-testid="stSidebar"] .st-key-nav_batch_history button[kind="secondary"]:hover,
+    section[data-testid="stSidebar"] .st-key-nav_tickets_feedback button[kind="secondary"]:hover {
+        background: #f8fafc !important;
+        color: #0f172a !important;
+    }
+
+    /* Active state */
+    section[data-testid="stSidebar"] .st-key-nav_dashboard button[kind="primary"],
+    section[data-testid="stSidebar"] .st-key-nav_analysis button[kind="primary"],
+    section[data-testid="stSidebar"] .st-key-nav_batch_history button[kind="primary"],
+    section[data-testid="stSidebar"] .st-key-nav_tickets_feedback button[kind="primary"] {
+        background: #f1f5f9 !important;
+        color: #0f172a !important;
+        font-weight: 600 !important;
+    }
+    section[data-testid="stSidebar"] .st-key-nav_dashboard button[kind="primary"] p,
+    section[data-testid="stSidebar"] .st-key-nav_analysis button[kind="primary"] p,
+    section[data-testid="stSidebar"] .st-key-nav_batch_history button[kind="primary"] p,
+    section[data-testid="stSidebar"] .st-key-nav_tickets_feedback button[kind="primary"] p {
+        font-weight: 600 !important;
+        color: #0f172a !important;
+    }
+
+    /* Keyboard focus only */
+    section[data-testid="stSidebar"] button:focus:not(:focus-visible) {
+        outline: none !important;
+        box-shadow: none !important;
+    }
+
+    /* Monochrome outline SVG icons via CSS mask-image */
+    section[data-testid="stSidebar"] .st-key-nav_dashboard button::before,
+    section[data-testid="stSidebar"] .st-key-nav_analysis button::before,
+    section[data-testid="stSidebar"] .st-key-nav_batch_history button::before,
+    section[data-testid="stSidebar"] .st-key-nav_tickets_feedback button::before {
+        content: "";
+        width: 17px;
+        height: 17px;
+        flex-shrink: 0;
+        display: inline-block;
+        background-color: #94a3b8;
+        -webkit-mask-repeat: no-repeat;
+        mask-repeat: no-repeat;
+        -webkit-mask-position: center;
+        mask-position: center;
+        -webkit-mask-size: contain;
+        mask-size: contain;
+        transition: background-color 0.14s ease;
+    }
+    section[data-testid="stSidebar"] .st-key-nav_dashboard button[kind="secondary"]:hover::before,
+    section[data-testid="stSidebar"] .st-key-nav_analysis button[kind="secondary"]:hover::before,
+    section[data-testid="stSidebar"] .st-key-nav_batch_history button[kind="secondary"]:hover::before,
+    section[data-testid="stSidebar"] .st-key-nav_tickets_feedback button[kind="secondary"]:hover::before {
+        background-color: #475569;
+    }
+    section[data-testid="stSidebar"] .st-key-nav_dashboard button[kind="primary"]::before,
+    section[data-testid="stSidebar"] .st-key-nav_analysis button[kind="primary"]::before,
+    section[data-testid="stSidebar"] .st-key-nav_batch_history button[kind="primary"]::before,
+    section[data-testid="stSidebar"] .st-key-nav_tickets_feedback button[kind="primary"]::before {
+        background-color: #0f172a;
+    }
+
+    /* LayoutGrid icon */
+    section[data-testid="stSidebar"] .st-key-nav_dashboard button::before {
+        -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect width='7' height='7' x='3' y='3' rx='1'/%3E%3Crect width='7' height='7' x='14' y='3' rx='1'/%3E%3Crect width='7' height='7' x='14' y='14' rx='1'/%3E%3Crect width='7' height='7' x='3' y='14' rx='1'/%3E%3C/svg%3E");
+        mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect width='7' height='7' x='3' y='3' rx='1'/%3E%3Crect width='7' height='7' x='14' y='3' rx='1'/%3E%3Crect width='7' height='7' x='14' y='14' rx='1'/%3E%3Crect width='7' height='7' x='3' y='14' rx='1'/%3E%3C/svg%3E");
+    }
+    /* Microscope icon */
+    section[data-testid="stSidebar"] .st-key-nav_analysis button::before {
+        -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 18h8'/%3E%3Cpath d='M3 22h18'/%3E%3Cpath d='M14 22a7 7 0 1 0 0-14h-1'/%3E%3Cpath d='M9 14h2'/%3E%3Cpath d='M9 12a2 2 0 0 1-2-2V6h6v4a2 2 0 0 1-2 2Z'/%3E%3Cpath d='M12 6V3a1 1 0 0 0-1-1H9a1 1 0 0 0-1 1v3'/%3E%3C/svg%3E");
+        mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 18h8'/%3E%3Cpath d='M3 22h18'/%3E%3Cpath d='M14 22a7 7 0 1 0 0-14h-1'/%3E%3Cpath d='M9 14h2'/%3E%3Cpath d='M9 12a2 2 0 0 1-2-2V6h6v4a2 2 0 0 1-2 2Z'/%3E%3Cpath d='M12 6V3a1 1 0 0 0-1-1H9a1 1 0 0 0-1 1v3'/%3E%3C/svg%3E");
+    }
+    /* Archive-box icon */
+    section[data-testid="stSidebar"] .st-key-nav_batch_history button::before {
+        -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect width='20' height='5' x='2' y='3' rx='1'/%3E%3Cpath d='M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8'/%3E%3Cpath d='M10 12h4'/%3E%3C/svg%3E");
+        mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect width='20' height='5' x='2' y='3' rx='1'/%3E%3Cpath d='M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8'/%3E%3Cpath d='M10 12h4'/%3E%3C/svg%3E");
+    }
+    /* Ticket icon */
+    section[data-testid="stSidebar"] .st-key-nav_tickets_feedback button::before {
+        -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M2 9a3 3 0 0 1 0 6v2a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-2a3 3 0 0 1 0-6V7a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2Z'/%3E%3Cpath d='M13 5v2'/%3E%3Cpath d='M13 17v2'/%3E%3Cpath d='M13 11v2'/%3E%3C/svg%3E");
+        mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M2 9a3 3 0 0 1 0 6v2a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-2a3 3 0 0 1 0-6V7a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2Z'/%3E%3Cpath d='M13 5v2'/%3E%3Cpath d='M13 17v2'/%3E%3Cpath d='M13 11v2'/%3E%3C/svg%3E");
+    }
+
+    /* Full-bleed flat bottom system footer */
+    .mm-sidebar-footer {
+        background: #f8fafc;
+        border-top: 1px solid #e2e8f0;
+        border-left: none;
+        border-right: none;
+        border-bottom: none;
+        border-radius: 0;
+        padding: 12px 16px;
+    }
+    .mm-footer-status {
+        display: flex;
+        align-items: center;
+        gap: 7px;
+        font-size: 12px;
+        font-weight: 600;
+        color: #0f172a;
+        line-height: 1.3;
+    }
+    .mm-footer-models {
+        margin-top: 4px;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        font-size: 11px;
+        color: #64748b;
+        line-height: 1.35;
+        word-break: break-word;
     }
     .mm-dot-online {
-        width: 8px;
-        height: 8px;
+        width: 7px;
+        height: 7px;
         border-radius: 50%;
-        background: #22C55E;
+        background: #22c55e;
         display: inline-block;
         flex-shrink: 0;
     }
@@ -707,30 +904,35 @@ if "timescale" not in st.session_state:
     st.session_state["timescale"] = "All"
 
 # ---------------------------------------------------------------------------
-# Left Sidebar Branding & Navigation
+# Left Sidebar Branding & Minimal Navigation
 # ---------------------------------------------------------------------------
 with st.sidebar:
     st.markdown(
         """
         <div class="mm-side-brand">
-            <div class="mm-side-title">⚡ MeterMind</div>
-            <div class="mm-side-sub">Revenue Protection System</div>
+            <div class="mm-side-logo-box">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/>
+                </svg>
+            </div>
+            <div class="mm-side-title">MeterMind</div>
         </div>
+        <div class="mm-side-eyebrow">WORKSPACE</div>
         """,
         unsafe_allow_html=True,
     )
 
     nav_items = [
-        ("Dashboard", "📊 Dashboard"),
-        ("Analysis", "🔬 Analysis"),
-        ("Batch History", "🗂️ Batch History"),
-        ("Tickets & Feedback", "🎫 Tickets & Feedback"),
+        ("Dashboard", "Dashboard", "nav_dashboard"),
+        ("Analysis", "Analysis", "nav_analysis"),
+        ("Batch History", "Batch History", "nav_batch_history"),
+        ("Tickets & Feedback", "Tickets & Feedback", "nav_tickets_feedback"),
     ]
-    for page_key, label in nav_items:
+    for page_key, label, btn_key in nav_items:
         is_active = st.session_state["active_page"] == page_key
         if st.button(
             label,
-            key=f"nav_{page_key}",
+            key=btn_key,
             type="primary" if is_active else "secondary",
             use_container_width=True,
         ):
@@ -739,17 +941,25 @@ with st.sidebar:
 
     ok_health, health_data = st.session_state["health_cache"]
     if ok_health:
-        db_mode = health_data.get("db_mode", "local_sqlite")
-        storage_mode = health_data.get("storage_mode", "local_disk")
+        raw_db = health_data.get("db_mode", "local_sqlite")
+        raw_storage = health_data.get("storage_mode", "local_disk")
+        db_short = "Postgres" if raw_db == "cloud_postgres" else ("SQLite" if raw_db == "local_sqlite" else raw_db)
+        st_short = (
+            "B2"
+            if raw_storage == "backblaze_b2"
+            else ("R2" if raw_storage == "cloudflare_r2" else ("Local" if raw_storage == "local_disk" else raw_storage))
+        )
         active_models = health_data.get("active_models") or {}
         daily_ver = active_models.get("daily_energy") or health_data.get("model_version", "supervised_v1")
         interval_ver = active_models.get("interval_3phase") or "base_interval_v1"
         st.markdown(
             f"""
-            <div class="mm-status-card">
-                <div class="mm-status-row"><span class="mm-badge mm-badge-model" style="white-space:nowrap;">Daily: {daily_ver}</span></div>
-                <div class="mm-status-row"><span class="mm-badge mm-badge-mode" style="white-space:nowrap;">Interval: {interval_ver}</span></div>
-                <div class="mm-status-row"><span class="mm-dot-online"></span><span>API: Online ({db_mode} / {storage_mode})</span></div>
+            <div class="mm-sidebar-footer">
+                <div class="mm-footer-status">
+                    <span class="mm-dot-online"></span>
+                    <span>API Online · {db_short} / {st_short}</span>
+                </div>
+                <div class="mm-footer-models">{daily_ver} · {interval_ver}</div>
             </div>
             """,
             unsafe_allow_html=True,
@@ -757,9 +967,12 @@ with st.sidebar:
     else:
         st.markdown(
             """
-            <div class="mm-status-card">
-                <div class="mm-status-row"><span class="mm-badge mm-badge-model">Model: Supervised ML (v1)</span></div>
-                <div class="mm-status-row"><span class="mm-dot-offline"></span><span>API: Offline / Waking up</span></div>
+            <div class="mm-sidebar-footer">
+                <div class="mm-footer-status">
+                    <span class="mm-dot-offline"></span>
+                    <span>API Offline</span>
+                </div>
+                <div class="mm-footer-models">Waking up backend…</div>
             </div>
             """,
             unsafe_allow_html=True,
