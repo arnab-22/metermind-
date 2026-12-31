@@ -93,6 +93,13 @@ def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _validate_safe_version(version: str) -> str:
+    clean = (version or "").strip()
+    if not clean or "/" in clean or "\\" in clean or ".." in clean or "\x00" in clean:
+        raise ValueError(f"Invalid model version identifier: '{version}'.")
+    return clean
+
+
 def _safe_finite_float(val: Any) -> float:
     if val is None:
         return 0.0
@@ -254,7 +261,7 @@ def _collect_verified_feedback_deduped(
         if not all(col in feats for col in expected_cols):
             continue
 
-        dedup_key = (str(row.meter_id), detected_mode, str(snap.run_id or row.run_id or ""))
+        dedup_key = (str(row.meter_id).strip().upper(), detected_mode, str(snap.run_id or row.run_id or "").strip())
         if dedup_key in seen_keys:
             deduplicated_count += 1
             continue
@@ -356,9 +363,9 @@ def _previous_feedback_count(db: Session, model_mode: str) -> int:
 
 def _detect_phase_confounding_warning(X: np.ndarray, y: np.ndarray) -> str | None:
     """Warn if class-0 and class-1 differ systematically by single-phase vs 3-phase spread."""
-    if X.shape[1] < 4:
+    if X.ndim != 2 or X.shape[0] == 0 or X.shape[1] < 4:
         return None
-    spread = X[:, 3]  # max_phase_spread
+    spread = np.nan_to_num(X[:, 3].astype(float), nan=0.0, posinf=0.0, neginf=0.0)
     c0 = spread[y == 0]
     c1 = spread[y == 1]
     if len(c0) == 0 or len(c1) == 0:
@@ -706,6 +713,8 @@ def rollback_model(
     models_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Activate/switch between original baseline models and any retained retrained version."""
+    model_mode = (model_mode or "").strip()
+    version = _validate_safe_version(version)
     if model_mode not in {"daily_energy", "interval_3phase"}:
         raise ValueError("model_mode must be 'daily_energy' or 'interval_3phase'.")
 
@@ -777,6 +786,8 @@ def delete_model_version(
     version: str,
 ) -> dict[str, Any]:
     """Delete an inactive, non-original faulty model from DB, B2, and local cache."""
+    model_mode = (model_mode or "").strip()
+    version = _validate_safe_version(version)
     if model_mode not in {"daily_energy", "interval_3phase"}:
         raise ValueError("model_mode must be 'daily_energy' or 'interval_3phase'.")
 

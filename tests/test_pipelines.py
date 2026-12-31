@@ -1767,3 +1767,82 @@ class TestLowRamExcelIngestion:
         assert r.status_code == 401
         after = set(Path(tempfile.gettempdir()).glob("*.csv"))
         assert after - before == set()
+
+    def test_audit_path_traversal_and_seed_preserves_active(self, tmp_path, monkeypatch):
+        from backend.core.ml_scoring import clear_interval_model
+        from backend.db import ModelArtifact
+        import backend.retrain as retrain_mod
+
+        helper = TestProductionDurability()
+        client, TestingSession, app, test_engine, _ = helper._make_isolated_env(tmp_path, monkeypatch)
+        try:
+            # 1. Path traversal / bad version rejected with ValueError (HTTP 400)
+            with pytest.raises(ValueError):
+                retrain_mod.delete_model_version(TestingSession(), "interval_3phase", "../daily_changeover_v1.joblib")
+            with pytest.raises(ValueError):
+                retrain_mod.rollback_model(TestingSession(), "interval_3phase", "bad\\version")
+
+            # 2. seed_original_models does NOT overwrite already-active interval_changeover_v1.2
+            db = TestingSession()
+            db.add(
+                ModelArtifact(
+                    model_mode="interval_3phase",
+                    version="interval_changeover_v1.2",
+                    storage_backend="backblaze_b2",
+                    storage_key="models/interval_3phase/interval_changeover_v1.2.joblib",
+                    sha256="a" * 64,
+                    is_active=True,
+                    is_original=False,
+                )
+            )
+            db.commit()
+            retrain_mod.seed_original_models(db)
+            active_rows = (
+                db.query(ModelArtifact)
+                .filter(ModelArtifact.model_mode == "interval_3phase", ModelArtifact.is_active.is_(True))
+                .all()
+            )
+            assert len(active_rows) == 1
+            assert active_rows[0].version == "interval_changeover_v1.2"
+            orig_row = (
+                db.query(ModelArtifact)
+                .filter(ModelArtifact.model_mode == "interval_3phase", ModelArtifact.version == "base_interval_v1")
+                .first()
+            )
+            assert orig_row is not None
+            assert orig_row.is_original is True
+            assert orig_row.is_active is False
+
+            # 3. B2 delete error returns clean warning without crashing
+            def _b2_fail(_k, _b):
+                return False, "remote_delete_failed: timeout"
+
+            monkeypatch.setattr(retrain_mod, "delete_model_object", _b2_fail)
+            db.add(
+                ModelArtifact(
+                    model_mode="interval_3phase",
+                    version="interval_changeover_v1.9",
+                    storage_backend="backblaze_b2",
+                    storage_key="models/interval_3phase/interval_changeover_v1.9.joblib",
+                    sha256="b" * 64,
+                    is_active=False,
+                    is_original=False,
+                )
+            )
+            db.commit()
+            del_resp = retrain_mod.delete_model_version(db, "interval_3phase", "interval_changeover_v1.9")
+            assert del_resp["deleted"] is True
+            assert del_resp["warning"] is not None
+            assert "timeout" in del_resp["warning"]
+            db.close()
+
+            # 4. _detect_phase_confounding_warning handles NaN cleanly
+            import numpy as np
+            X_nan = np.array([[0.1, 1.0, 0.2, float("nan"), 0.0, 0.0], [0.8, 9.0, 4.0, 12.0, 20.0, 5.0]])
+            y_nan = np.array([0, 1])
+            w = retrain_mod._detect_phase_confounding_warning(X_nan, y_nan)
+            assert w is not None and "phase-confounding" in w.lower()
+        finally:
+            app.dependency_overrides.clear()
+            clear_interval_model()
+            test_engine.dispose()
